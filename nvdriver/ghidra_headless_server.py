@@ -409,7 +409,7 @@ class GhidraAPI:
         return json.dumps({"project": self._project_key, "root": root,
                            "scripts": scripts})
 
-    def run_script(self, script, args=""):
+    def run_script(self, script, args="", read_only=True):
         """Compile and run one GhidraScript from the active project's
         collection against the active program, inside one transaction, and
         return what it printed.  script is a file name, a stage folder name
@@ -462,6 +462,10 @@ class GhidraAPI:
             return json.dumps({"status": "ok", "script": path,
                                "output": str(output.toString())[-20000:]})
 
+        if read_only:
+            # nvdriver variant: the shared analysis database is read-only. The script runs in a
+            # transaction that is always rolled back and never counts toward auto-save.
+            return self._with_rollback("run_script (read-only) " + os.path.basename(path), work)
         return self._with_transaction("run_script " + os.path.basename(path), work)
 
     def get_all_functions(self, offset=0, limit=100):
@@ -2567,6 +2571,54 @@ class GhidraAPI:
         except Exception as e:
             return json.dumps({"error": f"Failed to read int array: {str(e)}"})
 
+    # --- nvdriver variant: architecture awareness -------------------------------------
+    MSVC32_ONLY_ENDPOINTS = frozenset({
+        "get_seh_frame_info", "materialize_ecx_thiscall_callback",
+        "materialize_ecx_thiscall_receiver", "set_this_type", "get_allocation_site_info",
+        "abi_summary", "resolve_switch_dispatch", "trace_vtable_assignments",
+        "find_thunk_candidates", "classify_function_inventory",
+    })
+
+    def _arch_info(self):
+        """Processor, address size, compiler spec and executable format of the program."""
+        if self.program is None:
+            return None
+        lang = self.program.getLanguage()
+        return {
+            "processor": str(lang.getProcessor()),
+            "size": int(lang.getLanguageDescription().getSize()),
+            "pointer_size": int(self.program.getDefaultPointerSize()),
+            "language": str(lang.getLanguageID()),
+            "compiler": str(self.program.getCompilerSpec().getCompilerSpecID()),
+            "format": str(self.program.getExecutableFormat()),
+        }
+
+    def _pointer_size(self):
+        info = self._arch_info()
+        return info["pointer_size"] if info else 4
+
+    def _is_x86_64(self):
+        info = self._arch_info()
+        return bool(info) and info["processor"] == "x86" and info["size"] == 64
+
+    def architecture_gate(self, endpoint):
+        """Refuse a 32-bit-x86/MSVC-only tool on a program it cannot analyse correctly,
+        instead of returning a misleading result. None means the tool may run."""
+        if endpoint not in self.MSVC32_ONLY_ENDPOINTS:
+            return None
+        info = self._arch_info()
+        if info is None:
+            return None
+        msvc = "windows" in info["compiler"].lower() or "portable executable" in info["format"].lower()
+        if info["processor"] == "x86" and info["size"] == 32 and msvc:
+            return None
+        return json.dumps({
+            "error": (f"/{endpoint} is not supported for this program: it assumes 32-bit x86 "
+                      f"MSVC code (ECX this, stack-pushed arguments, MSVC SEH, switch or vtable idioms)."),
+            "unsupported": True,
+            "architecture": info,
+        })
+
     def read_pointer_array(self, address_str, count):
         """Read `count` consecutive 32-bit pointers from memory and resolve
         each pointer value to a known symbol in the program (function name,
@@ -2579,17 +2631,19 @@ class GhidraAPI:
         if count <= 0:
             return json.dumps({"error": "count must be positive"})
         try:
-            raw_bytes, actual = self._read_raw_bytes(addr, count * 4)
-            n = actual // 4
+            ps = self._pointer_size()
+            fmt_char = 'Q' if ps == 8 else 'I'
+            raw_bytes, actual = self._read_raw_bytes(addr, count * ps)
+            n = actual // ps
             import struct
-            values = list(struct.unpack('<' + 'I' * n, raw_bytes[:n * 4]))
+            values = list(struct.unpack('<' + fmt_char * n, raw_bytes[:n * ps]))
             pointers = []
             sym_table = self._program.getSymbolTable()
             for i, val in enumerate(values):
                 entry = {
                     "index": i,
-                    "address": str(addr.add(i * 4)),
-                    "pointer_hex": f"0x{val:08x}",
+                    "address": str(addr.add(i * ps)),
+                    "pointer_hex": f"0x{val:0{ps * 2}x}",
                     "is_null": val == 0,
                 }
                 if val != 0:
@@ -2759,6 +2813,23 @@ class GhidraAPI:
                         break
         except Exception:
             pass
+
+        if self._is_x86_64():
+            # The ESP walk below models 32-bit x86 (4-byte PUSH/POP, stdcall purges). It is
+            # not valid for x86-64, so only Ghidra's own resolved stack offset is reported.
+            return json.dumps({
+                "function": fn.getName(),
+                "function_entry": str(fn.getEntryPoint()),
+                "target_address": address_str,
+                "stack_depth_at_target": None,
+                "resolved_stack_offset": resolved_stack_offset,
+                "resolved_stack_offset_note": (
+                    "From Ghidra's own StackReference on this instruction's operand "
+                    "(authoritative) when not null."),
+                "simulation": "unsupported on x86-64 (the fallback ESP walk models 32-bit x86 only)",
+                "stack_affecting_ops": [],
+                "num_stack_ops": 0,
+            })
 
         body = fn.getBody()
         try:
@@ -3670,6 +3741,63 @@ class GhidraAPI:
             pass
         return entry
 
+    _SYSV_ARG_REGISTERS = (
+        ("RDI", "EDI", "DI", "DIL"), ("RSI", "ESI", "SI", "SIL"), ("RDX", "EDX", "DX", "DL"),
+        ("RCX", "ECX", "CX", "CL"), ("R8", "R8D", "R8W", "R8B"), ("R9", "R9D", "R9W", "R9B"),
+    )
+
+    def _sysv_register_arguments(self, call_instr, max_args, lookback):
+        """System V AMD64: the first six integer/pointer arguments are in RDI, RSI, RDX, RCX,
+        R8 and R9. For each, report the nearest preceding instruction in straight-line code
+        that writes the register (stops at CALL/JMP/RET or a branch target). Heuristic."""
+        wanted = list(self._SYSV_ARG_REGISTERS[:max(0, min(max_args, 6))])
+        found = {}
+        cur = call_instr.getPrevious()
+        steps = 0
+        while cur is not None and steps < lookback and len(found) < len(wanted):
+            mnem = cur.getMnemonicString().upper()
+            if mnem in ("CALL", "JMP", "RET", "RETN") or mnem.startswith("J"):
+                break
+            try:
+                dst = str(cur.getOpObjects(0)[0]).upper() if cur.getNumOperands() >= 1 else None
+            except Exception:
+                dst = None
+            for index, aliases in enumerate(wanted):
+                if index in found or dst not in aliases:
+                    continue
+                entry = {"arg_index": index, "register": aliases[0], "set_at": str(cur.getMinAddress()),
+                         "instruction": str(cur)}
+                scalar = None
+                try:
+                    scalar = cur.getScalar(1)
+                except Exception:
+                    pass
+                src = None
+                try:
+                    if cur.getNumOperands() >= 2 and len(cur.getOpObjects(1)) == 1:
+                        src = str(cur.getOpObjects(1)[0]).upper()
+                except Exception:
+                    pass
+                if mnem == "XOR" and src == dst:
+                    entry["resolved"] = "zero"
+                    entry["value"] = 0
+                elif scalar is not None and mnem in ("MOV", "LEA"):
+                    entry["resolved"] = "immediate"
+                    entry.update(self._resolve_scalar_arg(int(scalar.getValue())))
+                elif src is not None and mnem == "MOV" and any(src in a for a in self._SYSV_ARG_REGISTERS + (("RAX", "EAX"), ("RBX", "EBX"), ("RBP", "EBP"), ("R12", "R12D"), ("R13", "R13D"), ("R14", "R14D"), ("R15", "R15D"))):
+                    entry["resolved"] = "register_copy"
+                    entry["source_register"] = src
+                else:
+                    entry["resolved"] = "expression"
+                found[index] = entry
+            cur = cur.getPrevious()
+            steps += 1
+        arguments = []
+        for index, aliases in enumerate(wanted):
+            arguments.append(found.get(index, {"arg_index": index, "register": aliases[0],
+                                                "resolved": "not_set_in_straight_line_code"}))
+        return arguments
+
     def _do_resolve_call_site_context(self, address_str, max_args, lookback, lookahead):
         addr = self.program.getAddressFactory().getAddress(address_str)
         if addr is None:
@@ -3765,6 +3893,8 @@ class GhidraAPI:
         arguments = list(reversed(pushes))
         for i, a in enumerate(arguments):
             a["arg_index"] = i
+        if self._is_x86_64():
+            arguments = self._sysv_register_arguments(instr, max_args, lookback)
 
         # Forward scan: what happens to the return value (EAX)?
         result_sink = {"kind": "unresolved_or_discarded"}
@@ -3847,10 +3977,14 @@ class GhidraAPI:
             "callee_name": callee_name,
             "arguments": arguments,
             "result_sink": result_sink,
-            "note": ("Mechanical heuristic (contiguous-backward-PUSH-run + one-level "
-                     "register backtrack; forward EAX-use scan) -- not authoritative. "
-                     "Confirm against the real decompile before relying on a resolved "
-                     "argument or result sink, per this project's own RE discipline."),
+            "note": (("Mechanical heuristic (System V AMD64: nearest straight-line write to "
+                      "RDI/RSI/RDX/RCX/R8/R9; stack arguments beyond the sixth not recovered; "
+                      "forward RAX/EAX-use scan) -- not authoritative. ")
+                     if self._is_x86_64() else
+                     ("Mechanical heuristic (contiguous-backward-PUSH-run + one-level "
+                      "register backtrack; forward EAX-use scan) -- not authoritative. "))
+                    + "Confirm against the real decompile before relying on a resolved "
+                      "argument or result sink, per this project's own RE discipline.",
         }
 
     def map_function_by_debug_strings(self, filter_str=None, string_addresses=None, min_hits=1):
@@ -4827,6 +4961,15 @@ class GhidraAPI:
         return json.dumps(result)
 
     # ── Write operations ──────────────────────────────────────────
+
+    def _with_rollback(self, description, fn):
+        """Run fn inside a transaction that is always rolled back: no change it makes is kept,
+        and it is not counted as a write (so it never triggers an auto-save)."""
+        tx_id = self._program.startTransaction(description)
+        try:
+            return fn()
+        finally:
+            self._program.endTransaction(tx_id, False)
 
     def _with_transaction(self, description, fn):
         """Execute fn inside a Ghidra transaction. fn() is a callable returning
@@ -7615,7 +7758,7 @@ class GhidraAPI:
         if min_slots < 3:
             return json.dumps({"error": "min_slots must be at least 3"})
 
-        POINTER_SIZE = 4
+        POINTER_SIZE = self._pointer_size()
         PADDING_MIN_RUN = 3
         candidates = []
         padding_slots_filtered = 0
@@ -7691,7 +7834,7 @@ class GhidraAPI:
                 if actual != POINTER_SIZE:
                     finish_run()
                     continue
-                value = struct.unpack("<I", raw)[0]
+                value = struct.unpack("<Q" if POINTER_SIZE == 8 else "<I", raw)[0]
                 target = self.program.getAddressFactory().getAddress(f"0x{value:x}")
                 fn = self._function_manager.getFunctionAt(target) if target is not None else None
                 if fn is None:
@@ -8474,20 +8617,20 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                         {"path": "/read_double_array", "params": {"address": "hex str", "count": "int (1)"}, "description": "Read consecutive 64-bit doubles as array"},
                         {"path": "/read_int", "params": {"address": "hex str", "size": "int (4)", "signed": "bool (true)"}, "description": "Read integer (1/2/4/8 bytes, signed/unsigned). Returns both value (decimal) and hex (zero-padded unsigned bit pattern)."},
                         {"path": "/read_int_array", "params": {"address": "hex str", "count": "int", "size": "int (4)", "signed": "bool (false)"}, "description": "Read consecutive integers (1/2/4/8 bytes each) as an array. Returns both values (decimal) and hex_values -- replaces the get_bytes-then-struct.unpack-by-hand pattern for table dumps."},
-                        {"path": "/read_pointer_array", "params": {"address": "hex str", "count": "int"}, "description": "Read `count` consecutive 32-bit pointers and resolve each to a program symbol name, function entry point, or data type when one exists at the target address. Returns per-pointer {index, address, pointer_hex, is_null, symbol, is_function, data_type} -- saves the manual read_int_array → lookup-by-address cycle for vtable/offset-table RE."},
+                        {"path": "/read_pointer_array", "params": {"address": "hex str", "count": "int"}, "description": "Read `count` consecutive pointers (pointer size follows the program: 4 bytes on 32-bit, 8 bytes on x86-64) and resolve each to a program symbol name, function entry point, or data type when one exists at the target address. Returns per-pointer {index, address, pointer_hex, is_null, symbol, is_function, data_type} -- saves the manual read_int_array → lookup-by-address cycle for vtable/offset-table RE."},
                         {"path": "/read_float_matrix", "params": {"address": "hex str", "row_stride_bytes": "int", "num_rows": "int", "row_length": "int"}, "description": "Read num_rows rows of row_length consecutive 32-bit floats each, rows spaced row_stride_bytes apart (may differ from row_length*4, e.g. a per-feature table padded to a wider struct stride). Replaces the manual 'compute base+i*stride by hand, call read_float/read_float_array per row' cycle -- a real source of hex-arithmetic slips (e.g. 5*0x154 != 0x6a8). Returns {rows: [[...],...], row_lengths} -- a short row_length means that row ran past mapped memory."},
-                        {"path": "/resolve_switch_dispatch", "params": {"byte_table_addr": "hex str", "entry_count": "int", "jump_table_addr": "hex str", "case_value_start": "int (0)"}, "description": "Resolve an MSVC-style switch dispatched via a per-case byte index table feeding a pointer jump table (MOV AL,[EDX+byte_table]; JMP [EAX*4+jump_table]). Reports groups_by_handler_address (case values sharing the SAME actual code, which is the grouping decompiler output shows -- two different byte-table group indices can point at an identical deduplicated handler) and standalone_case_values (cases with a handler address no other case shares -- a strong signal that case needs independent verification, not an assumption it behaves like its numeric neighbors). Replaces the manual get_bytes(byte_table) + read_pointer_array(jump_table) + cross-reference-by-hand cycle."},
+                        {"path": "/resolve_switch_dispatch", "params": {"byte_table_addr": "hex str", "entry_count": "int", "jump_table_addr": "hex str", "case_value_start": "int (0)"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Resolve an MSVC-style switch dispatched via a per-case byte index table feeding a pointer jump table (MOV AL,[EDX+byte_table]; JMP [EAX*4+jump_table]). Reports groups_by_handler_address (case values sharing the SAME actual code, which is the grouping decompiler output shows -- two different byte-table group indices can point at an identical deduplicated handler) and standalone_case_values (cases with a handler address no other case shares -- a strong signal that case needs independent verification, not an assumption it behaves like its numeric neighbors). Replaces the manual get_bytes(byte_table) + read_pointer_array(jump_table) + cross-reference-by-hand cycle."},
                         {"path": "/trace_fpu_stack", "params": {"address": "hex str", "start_offset": "int (0)", "count": "int (20)", "start_address": "hex str (optional)", "fpu_only": "bool (false)"}, "description": "Trace x87 FPU stack through instruction sequence. Use start_address (hex) or start_offset (index). fpu_only=true suppresses non-FPU rows."},
-                        {"path": "/stack_depth", "params": {"address": "hex str"}, "description": "Compute cumulative ESP delta from function entry to a specific instruction address. Bridges stack variable frame-offsets with raw [ESP+N] displacement."},
+                        {"path": "/stack_depth", "params": {"address": "hex str"}, "description": "Resolve a stack operand at an instruction to its frame offset (Ghidra stack analysis). The hand-simulated ESP walk runs on 32-bit x86 only; on x86-64 it is reported as unsupported and stack_depth_at_target is null."},
                         {"path": "/get_referenced_strings", "params": {"address": "hex str"}, "description": "Find all defined string data items referenced by instructions in the function containing `address`. Returns each string's value, address, the code address that references it, and reference type. Best-effort: only finds auto-analyzed references."},
-                        {"path": "/abi_summary", "params": {"address": "hex str"}, "description": "Mechanical calling-convention summary: scans every RET in the function for its stack-purge immediate and checks opening instructions for ECX-as-this evidence, including direct register aliases (e.g. MOV EBX, ECX then [EBX+offset]). Returns ret_purge_bytes_seen, stack_args_guess, convention_guess, thiscall_evidence. Best-effort, not authoritative -- cross-check per project Rule 12."},
+                        {"path": "/abi_summary", "params": {"address": "hex str"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Mechanical calling-convention summary: scans every RET in the function for its stack-purge immediate and checks opening instructions for ECX-as-this evidence, including direct register aliases (e.g. MOV EBX, ECX then [EBX+offset]). Returns ret_purge_bytes_seen, stack_args_guess, convention_guess, thiscall_evidence. Best-effort, not authoritative -- cross-check per project Rule 12."},
                         {"path": "/propose_struct_fields", "params": {"address": "hex str (function)", "this_param_index": "int (0)"}, "description": "Mechanize the offset arithmetic in struct-building RE: walks the function's PCODE, traces every LOAD/STORE's address operand AND every CALL's arguments back through COPY/CAST/INT_ADD/PTRADD/PTRSUB to the given parameter, and returns a proposed offset-sorted field list (offset, sizes_seen, size_ambiguous, reads/writes, passed_to_calls with callee name, sample_addresses). Validated live against CSpeakerPage::construct: direct writes alone found only 7 of ~12 real fields, the rest only show up via passed_to_calls (sub-object construction). A STARTING POINT for create_structure/create_structure_from_offsets, not a finished field list -- field names, semantic roles, and sub-object sizes still need a human reading the surrounding code."},
                         {"path": "/scan_unnamed_labels", "params": {"name_prefix": "str, default FUN_", "max_functions": "int, default 500", "max_string_len": "int, default 80", "limit": "int, default 200", "offset": "int, default 0"}, "description": "Bulk self-labeling-string scanner: for every still-unnamed function, walks its instructions' data references and raw-reads each target (bypassing Ghidra's string auto-analysis catalog, which can miss real strings) to find embedded self-labeling text -- 'Class::method', 'module.DLL: name', 'sourcefile.cpp: function_name:' (names the vendor source function; SCCS '@(#) $Id:' tags excluded), or bare 'name()' debug-trace labels. Replaces the manual grep-string-table -> get_xrefs_to -> check-caller-name cycle with one bulk pass. Returns candidates with function_address/current_name/matched_string/pattern/implied_symbol. Best-effort -- confirm via decompile before renaming, per Rule 6."},
                         {"path": "/find_class_ownership_strings", "params": {"max_functions": "int, default 5000", "max_string_len": "int, default 80", "limit": "int, default 200", "offset": "int, default 0", "only_mismatches": "bool, default false"}, "description": "Whole-DLL version of scan_unnamed_labels' string-classification core, but over EVERY function (not just unnamed ones). Shares its full pattern set incl. the 'MODULE_DLL!Class::method' raw-'!'-separator shape and the 'sourcefile.cpp: name:' shape. For every hit, compares the string's implied class against the function's CURRENT Ghidra namespace and flags namespace_mismatch (for 'file.cpp:' strings only when the token is a C<Upper> class name; the token is always returned as implied_symbol). Mechanizes this project's highest-leverage 2026-07-12 manual RE technique: both the CWave/CVoice and CUtility/CTextAnalyzer identity corrections were found by eyeballing exactly this kind of embedded string by hand. only_mismatches=true surfaces just the disagreements."},
-                        {"path": "/get_allocation_site_info", "params": {"address": "hex str, a CALL instruction"}, "description": "Given an allocator CALL (operator_new/malloc/etc.), walks backward for the pushed size argument and forward for a 'likely constructor' CALL that uses the returned pointer -- mechanizes the manual PUSH-before-CALL-plus-following-CALL walk this project used repeatedly to confirm CVoice/CWave/CUtility/CTextAnalyzer's real object sizes and constructors."},
-                        {"path": "/resolve_call_site_context", "params": {"address": "hex str, a CALL instruction", "max_args": "int (8)", "lookback": "int (40)", "lookahead": "int (15)"}, "description": "General version of get_allocation_site_info for ANY call site, any number of arguments. Walks backward for the contiguous PUSH run before the call (resolving each argument to an immediate + best-effort raw-bytes string preview, or one level through a register set by an immediately preceding MOV/LEA), and forward for what happens to the return value (compare-and-branch, store-to-address/variable, or used as an argument to another call). Built to replace the 'disassemble a big function, eyeball which PUSH feeds which of many calls to the same callee, eyeball what happens to EAX' cycle -- combine with get_xrefs_to(callee) to get all call site addresses, then call this once per site instead of re-reading surrounding disassembly by hand each time. Mechanical heuristic, not authoritative -- confirm against the real decompile."},
-                        {"path": "/classify_function_inventory", "params": {"name_prefix": "str, default FUN_", "max_functions": "int, default 8000", "limit": "int, default 500", "offset": "int, default 0"}, "description": "Triage the still-unnamed (FUN_*) inventory into likely-real vs. likely compiler-artifact (MSVC EH cleanup funclet / orphaned function-boundary fragment), so a raw 'N unnamed functions' backlog can be re-scoped before budgeting effort. Signals: 16-byte alignment (real MSVC entries are aligned; funclets/fragments are not), single-parent-only call refs (funclet), and zero refs (orphan). Per function: address/name/aligned16/body_size/num_call_refs/distinct_owner_funcs/total_refs/classification/reason, plus a summary count. READ-ONLY, heuristic -- confirm via decompile before delete_function. On FlexTalk.dll ~35% of 511 FUN_* were artifacts (11/11 sampled non-aligned were artifacts). See voxtalk/docs/RE_FUNCTION_INVENTORY_TAXONOMY_2026-07-12.md."},
-                        {"path": "/get_seh_frame_info", "params": {"address": "hex str, any address in the function"}, "description": "Detects the standard MSVC _except_handler3/4 SEH prologue idiom at a function's entry (push -1/push handler/push fs:[0]/mov fs:[0],esp -- the source of unaff_FS_OFFSET/local_10/puStack_c clutter seen in nearly every decompile in this binary) and reports the handler address/name. Read-only/informational; does not retype anything."},
+                        {"path": "/get_allocation_site_info", "params": {"address": "hex str, a CALL instruction"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Given an allocator CALL (operator_new/malloc/etc.), walks backward for the pushed size argument and forward for a 'likely constructor' CALL that uses the returned pointer -- mechanizes the manual PUSH-before-CALL-plus-following-CALL walk this project used repeatedly to confirm CVoice/CWave/CUtility/CTextAnalyzer's real object sizes and constructors."},
+                        {"path": "/resolve_call_site_context", "params": {"address": "hex str, a CALL instruction", "max_args": "int (8)", "lookback": "int (40)", "lookahead": "int (15)"}, "description": "General version of get_allocation_site_info for ANY call site, any number of arguments. On x86-64 it resolves the System V register arguments (RDI, RSI, RDX, RCX, R8, R9) from straight-line code before the call; on 32-bit x86 it walks backward for the contiguous PUSH run before the call (resolving each argument to an immediate + best-effort raw-bytes string preview, or one level through a register set by an immediately preceding MOV/LEA), and forward for what happens to the return value (compare-and-branch, store-to-address/variable, or used as an argument to another call). Built to replace the 'disassemble a big function, eyeball which PUSH feeds which of many calls to the same callee, eyeball what happens to EAX' cycle -- combine with get_xrefs_to(callee) to get all call site addresses, then call this once per site instead of re-reading surrounding disassembly by hand each time. Mechanical heuristic, not authoritative -- confirm against the real decompile."},
+                        {"path": "/classify_function_inventory", "params": {"name_prefix": "str, default FUN_", "max_functions": "int, default 8000", "limit": "int, default 500", "offset": "int, default 0"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Triage the still-unnamed (FUN_*) inventory into likely-real vs. likely compiler-artifact (MSVC EH cleanup funclet / orphaned function-boundary fragment), so a raw 'N unnamed functions' backlog can be re-scoped before budgeting effort. Signals: 16-byte alignment (real MSVC entries are aligned; funclets/fragments are not), single-parent-only call refs (funclet), and zero refs (orphan). Per function: address/name/aligned16/body_size/num_call_refs/distinct_owner_funcs/total_refs/classification/reason, plus a summary count. READ-ONLY, heuristic -- confirm via decompile before delete_function. On FlexTalk.dll ~35% of 511 FUN_* were artifacts (11/11 sampled non-aligned were artifacts). See voxtalk/docs/RE_FUNCTION_INVENTORY_TAXONOMY_2026-07-12.md."},
+                        {"path": "/get_seh_frame_info", "params": {"address": "hex str, any address in the function"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Detects the standard MSVC _except_handler3/4 SEH prologue idiom at a function's entry (push -1/push handler/push fs:[0]/mov fs:[0],esp -- the source of unaff_FS_OFFSET/local_10/puStack_c clutter seen in nearly every decompile in this binary) and reports the handler address/name. Read-only/informational; does not retype anything."},
                         {"path": "/map_function_by_debug_strings", "params": {"filter_str": "substring to search all defined strings for, e.g. 'QEND' or ':' (mutually exclusive with string_addresses)", "string_addresses": "comma-separated hex addresses, use instead of filter_str for an explicit known set", "min_hits": "int (1); only report functions with at least this many matching strings"}, "description": "Mechanizes the 'find the real vendor function behind a module's self-labeled debug/diagnostic strings' technique this project used to locate sdict_suffix_ending_analysis (the real QEND.CPP) from its 18 '\"QEND: ...\"' error strings: runs list_strings(filter_str) (or takes an explicit address list), resolves get_xrefs_to on every hit, groups by containing function, and returns each function's hits sorted by from_address -- an address-ordered roadmap of that function's branches straight from string content, with zero decompile calls. Also surfaces likely-wrong existing names when a function's hits don't match its current name's implied module. Read-only, string-xref-derived -- a navigation aid, not a substitute for a real decompile."},
                         {"path": "/manage_namespace", "params": {"operation": "'create'|'rename'|'move'", "path": "'/'-separated namespace path, e.g. 'CFoo/Inner'", "new_name": "required for rename", "new_parent_path": "required for move"}, "description": "POST: explicit namespace create/rename/move. Previously the only way to create a real Ghidra namespace was as a side effect of rename_function_by_address('Class::method', ...) -- this exposes the operation directly and adds rename/move, which nothing did before."},
                         {"path": "/set_parameter", "params": {"function_address": "hex str", "index": "int, 0-based", "new_name": "optional", "new_type": "optional, at least one of new_name/new_type required"}, "description": "POST: rename and/or retype a function parameter BY INDEX. Parameter 0 is guarded when it is Ghidra's implicit thiscall receiver; use set_this_type for that receiver and this endpoint for explicit parameters. Re-decompiles and reports decompile_shows_field_access honestly when new_type is a struct/pointer-to-struct."},
@@ -8495,9 +8638,9 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                         {"path": "/create_enum", "params": {"name": "str", "category": "str (Voxtalk)", "values": "JSON object {\"NAME\": int_value, ...}", "size": "int (4), byte width", "replace": "bool (false)"}, "description": "POST: create an enum data type. replace=false (default) refuses to alter an existing enum and returns its exact stored members; pass replace=true only to intentionally update that existing enum in place, preserving its uses."},
                         {"path": "/create_typedef", "params": {"name": "str", "category": "str (Voxtalk)", "base_type": "str, e.g. 'CVoiceFields *'"}, "description": "POST: create a typedef aliasing an existing type under a new name."},
                         {"path": "/create_function_pointer_type", "params": {"name": "str", "category": "str (Voxtalk)", "return_type": "str", "param_types": "JSON list of type-name strings, e.g. [\"int\", \"char *\"]", "calling_convention": "optional, e.g. '__thiscall'"}, "description": "POST: create a named function-pointer typedef. Directly useful for this project's recurring raw vtable-slot/callback call pattern ('(**(code**)*param_1)(...)') that currently has no queryable type at all."},
-                        {"path": "/find_thunk_candidates", "params": {"min_gap_bytes": "int, default 4", "max_gap_bytes": "int, default 128", "max_tail_bytes": "int, default 6", "limit": "int, default 200"}, "description": "Mechanical scan of address gaps between defined functions (in executable memory blocks) for the vtable-forwarding thunk shape: an indirect CALL through a register+offset followed shortly by RET, using a lightweight manual ModRM decode (not Ghidra's disassembler, so no side effects on false positives). Finds real thunks analyzeAll() left as undefined bytes because they're only reached via a vtable, never a direct CALL. Returns candidates with address/length_bytes/preceding_function/following_function. Best-effort -- verify with create_function + decompile before renaming."},
-                        {"path": "/find_vtable_candidates", "params": {"start": "hex str", "end": "hex str", "min_slots": "int, default 3"}, "description": "Read-only scan for aligned runs of 32-bit values that exactly equal existing Function entry addresses. Also reports existing vtable/vftable symbols as RTTI seeds; no analyzer is run."},
-                        {"path": "/trace_vtable_assignments", "params": {"address": "constructor/function hex str"}, "description": "Walk listing instructions in order and report detected MOV [this+0], vtable stores, including the lexical final assignment. ECX and simple register aliases are tracked; control flow is not evaluated."},
+                        {"path": "/find_thunk_candidates", "params": {"min_gap_bytes": "int, default 4", "max_gap_bytes": "int, default 128", "max_tail_bytes": "int, default 6", "limit": "int, default 200"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Mechanical scan of address gaps between defined functions (in executable memory blocks) for the vtable-forwarding thunk shape: an indirect CALL through a register+offset followed shortly by RET, using a lightweight manual ModRM decode (not Ghidra's disassembler, so no side effects on false positives). Finds real thunks analyzeAll() left as undefined bytes because they're only reached via a vtable, never a direct CALL. Returns candidates with address/length_bytes/preceding_function/following_function. Best-effort -- verify with create_function + decompile before renaming."},
+                        {"path": "/find_vtable_candidates", "params": {"start": "hex str", "end": "hex str", "min_slots": "int, default 3"}, "description": "Read-only scan for pointer-aligned runs of pointer-size values (4 or 8 bytes, from the program) that exactly equal existing Function entry addresses. Also reports existing vtable/vftable symbols as RTTI seeds; no analyzer is run."},
+                        {"path": "/trace_vtable_assignments", "params": {"address": "constructor/function hex str"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Walk listing instructions in order and report detected MOV [this+0], vtable stores, including the lexical final assignment. ECX and simple register aliases are tracked; control flow is not evaluated."},
                         {"path": "/classify_pointer_provenance", "params": {"address": "hex str, OR use function_address+offset instead", "function_address": "hex str", "offset": "hex str, struct-relative field offset", "max_backtrack": "int, default 15"}, "description": "Answers 'is this vtable/interface pointer a compile-time constant (keep tracing statically) or populated at runtime via GetProcAddress/LoadLibraryA (stop -- this binary alone can't resolve which DLL, go to registry/config data or an oracle capture)?' Two modes: a plain global address (uses xrefs), or function_address+offset for a struct-relative field Ghidra can't xref directly. Returns write_sites with a static_constant/runtime_dynamic/unknown classification per site plus evidence. Built after this exact ambiguity cost real time twice on the CTA+0x3b390 'Letter-To-Sound dictionary' question (TRUTH_LEDGER rows 533-537)."},
                         {"path": "/hook_point", "params": {"address": "hex str", "min_bytes": "int (5)"}, "description": "Find smallest instruction-aligned block starting at address that meets min_bytes. Returns instruction boundaries, total size, and safety flags for common hook sizes (5/6 bytes)."},
                         {"path": "/list_programs", "description": "List available programs in project"},
@@ -8507,7 +8650,7 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                         {"path": "/import_program", "params": {"path": "file to import", "folder": "project folder (/)", "analyze": "bool (false)"}, "description": "POST: import a binary into the active project and make it the active program. Limited to the project's import_roots when it has any."},
                         {"path": "/apply_map_symbols", "params": {"map_path": "MSVC linker .map", "demangle": "bool (true)", "create_functions": "bool (true)"}, "description": "POST: name the active program from an MSVC .map: every public and static symbol at its Rva+Base address, functions where the map flags f, mangled C++ names demangled into namespaces and signatures."},
                         {"path": "/list_scripts", "description": "The active project's GhidraScript collection, one entry per script in numbered stage order"},
-                        {"path": "/run_script", "params": {"script": "file name, stage folder or relative path", "args": "space-separated script args"}, "description": "POST: compile and run one GhidraScript from the active project's collection against the active program, inside one transaction; returns what it printed."},
+                        {"path": "/run_script", "params": {"script": "file name, stage folder or relative path", "args": "space-separated script args", "read_only": "bool, default true"}, "description": "POST: compile and run one GhidraScript from the active project's collection against the active program, inside one transaction; returns what it printed. read_only=true (default) always rolls the transaction back, so the script cannot change the database."},
                         {"path": "/rename_function_by_address", "description": "POST: rename function at address"},
                         {"path": "/renameFunction", "description": "POST: rename function by old name"},
                         {"path": "/renameData", "description": "POST: rename data label"},
@@ -8517,9 +8660,9 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                         {"path": "/set_function_prototype", "description": "POST: set function signature. WARNING (2026-08-20): confirmed to have two real bugs -- (1) no way to specify calling convention in the prototype string at all (FunctionSignatureParser's grammar has no keyword for it; 'int __thiscall Foo(...)' fails to parse), (2) weaker type resolution than set_this_type/set_full_prototype's _resolve_type_by_name (fails on some valid custom project struct-pointer types). Prefer /set_full_prototype for anything beyond a same-namespace return-type-only tweak."},
                         {"path": "/set_full_prototype", "params": {"function_address": "hex str", "calling_convention": "str, e.g. '__thiscall'/'__cdecl'/'__stdcall'/'__fastcall'/'unknown'", "return_type": "str, e.g. 'BOOL', 'void', 'MyStruct *'", "parameters": "JSON array string of {\"name\":str,\"type\":str} objects in order, e.g. '[{\"name\":\"this\",\"type\":\"CFoo *\"},{\"name\":\"arg1\",\"type\":\"int\"}]' -- for __thiscall, list 'this' explicitly as entry 0"}, "description": "POST (added 2026-08-20): set a function's COMPLETE prototype (calling convention + return type + full parameter list) via Function.updateFunction() -- the same real, verified-effective listing-level mechanism /set_this_type and /set_parameter use, not /set_function_prototype's broken ApplyFunctionSignatureCmd/FunctionSignatureParser path. Added to close a real gap found on this project: after delete_function+create_function resets a function to a signature-not-yet-locked state (getParameterCount()==0 even though the decompiler still shows inferred parameters), neither /set_this_type nor /set_parameter can bootstrap a fresh signature (they only modify EXISTING parameters), and /set_function_prototype fails on both bugs described in its own entry above. Re-decompiles afterward and reports decompile_shows_field_access (checked, not assumed) for the first checkable parameter, scoped to its own name -- don't trust a bare 'status: ok' alone."},
                         {"path": "/set_local_variable_type", "description": "POST: set local variable type by NAME. Fragile against renumbering (any retype call can silently rename OTHER locals in the same function on the next decompile) and cannot touch an auto-generated 'this' parameter (InvalidInputException). See /set_this_type and /retype_variable_at for the two targeted fixes."},
-                        {"path": "/set_this_type", "params": {"function_address": "hex str", "new_type": "str, e.g. 'MyStructFields *'", "force": "bool (false)", "override_detected_local": "bool (false)", "insert_as_new_parameter": "bool (false) -- PREPEND 'this' and keep every existing parameter, instead of overwriting parameter 0; the real fix once evidence shows 'this' is a genuinely separate value (added 2026-08-20)"}, "description": "POST: set the REAL type of a thiscall function's 'this' parameter via Function.updateFunction() (listing-level), not the data-type-level ApplyFunctionSignatureCmd /set_function_prototype uses -- that path was confirmed cosmetic-only (plate-comment only) for any function already namespaced to a class. Re-decompiles afterward and reports decompile_shows_field_access (checked, not assumed) plus a sample_line when a real '->field' access was found. GUARDED (2026-07-13, WIDENED 2026-08-20): refuses when Ghidra's calling-convention analysis says __cdecl/__stdcall (100% stack-only, never ECX), OR 'unknown' with more than one parameter already modeled, and parameter 0 isn't an auto-parameter -- closes real incidents (including a 2026-08-20 FALSE POSITIVE on 'unknown'-convention CScienceSheet::HandleControlCommand/::HandleDdeEvent, both 2-stack-param functions with an unspilled 'this' the old guard let through) where this silently retyped a genuine unrelated parameter instead of the real object pointer, while decompile_shows_field_access still reported true because the wrong variable happened to alias a same-shaped field. STRENGTHENED (2026-07-13, extended 2026-08-20): when refusing, scans for evidence TWO ways -- raw-disassembly 'MOV [EBP+/-N],ECX' (detected_ecx_local, the spilled-to-stack case) AND an unspilled 'in_ECX'/'unaff_ECX' register value used directly in the decompiled text (detected_in_ecx_register, added 2026-08-20 -- the shape the spill scan alone cannot see). If either is found, force=true ALONE still refuses; pass force=true together with insert_as_new_parameter=true to prepend 'this' and keep parameter 0 untouched (the correct fix for both evidence shapes), or override_detected_local=true together with force=true if parameter 0 is nonetheless confirmed correct."},
-                        {"path": "/materialize_ecx_thiscall_callback", "params": {"function_address": "hex str", "this_type": "pointer type", "stack_argument_type": "str (void *)", "stack_argument_name": "str (callback_argument)", "evidence_instruction_address": "required hex instruction address with [ECX+offset]", "expected_ret_purge_bytes": "must be 4", "replace_existing": "bool (false)"}, "description": "POST: safely repair Ghidra's parameterless model of a proven x86 callback ABI: requires a nominated direct [ECX+offset] instruction and every RET to be ret 4, then uses Function.updateFunction(__thiscall) to create a real ECX receiver plus one stack argument. Refuses to overwrite an existing signature unless replace_existing=true, and rolls back if Ghidra does not actually place this in ECX."},
-                        {"path": "/materialize_ecx_thiscall_receiver", "params": {"function_address": "hex str", "this_type": "pointer type", "evidence_instruction_address": "required hex instruction address with [ECX+offset] or MOV-reg,ECX alias"}, "description": "POST: safely repair a proven zero-stack-argument x86 ECX-receiver method. Requires a nominated direct receiver-derived access, permits only a simple MOV reg,ECX alias, proves every RET has zero cleanup, then creates exactly __thiscall(this). Refuses any existing signature and rolls back unless Ghidra places this in ECX."},
+                        {"path": "/set_this_type", "params": {"function_address": "hex str", "new_type": "str, e.g. 'MyStructFields *'", "force": "bool (false)", "override_detected_local": "bool (false)", "insert_as_new_parameter": "bool (false) -- PREPEND 'this' and keep every existing parameter, instead of overwriting parameter 0; the real fix once evidence shows 'this' is a genuinely separate value (added 2026-08-20)"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] POST: set the REAL type of a thiscall function's 'this' parameter via Function.updateFunction() (listing-level), not the data-type-level ApplyFunctionSignatureCmd /set_function_prototype uses -- that path was confirmed cosmetic-only (plate-comment only) for any function already namespaced to a class. Re-decompiles afterward and reports decompile_shows_field_access (checked, not assumed) plus a sample_line when a real '->field' access was found. GUARDED (2026-07-13, WIDENED 2026-08-20): refuses when Ghidra's calling-convention analysis says __cdecl/__stdcall (100% stack-only, never ECX), OR 'unknown' with more than one parameter already modeled, and parameter 0 isn't an auto-parameter -- closes real incidents (including a 2026-08-20 FALSE POSITIVE on 'unknown'-convention CScienceSheet::HandleControlCommand/::HandleDdeEvent, both 2-stack-param functions with an unspilled 'this' the old guard let through) where this silently retyped a genuine unrelated parameter instead of the real object pointer, while decompile_shows_field_access still reported true because the wrong variable happened to alias a same-shaped field. STRENGTHENED (2026-07-13, extended 2026-08-20): when refusing, scans for evidence TWO ways -- raw-disassembly 'MOV [EBP+/-N],ECX' (detected_ecx_local, the spilled-to-stack case) AND an unspilled 'in_ECX'/'unaff_ECX' register value used directly in the decompiled text (detected_in_ecx_register, added 2026-08-20 -- the shape the spill scan alone cannot see). If either is found, force=true ALONE still refuses; pass force=true together with insert_as_new_parameter=true to prepend 'this' and keep parameter 0 untouched (the correct fix for both evidence shapes), or override_detected_local=true together with force=true if parameter 0 is nonetheless confirmed correct."},
+                        {"path": "/materialize_ecx_thiscall_callback", "params": {"function_address": "hex str", "this_type": "pointer type", "stack_argument_type": "str (void *)", "stack_argument_name": "str (callback_argument)", "evidence_instruction_address": "required hex instruction address with [ECX+offset]", "expected_ret_purge_bytes": "must be 4", "replace_existing": "bool (false)"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] POST: safely repair Ghidra's parameterless model of a proven x86 callback ABI: requires a nominated direct [ECX+offset] instruction and every RET to be ret 4, then uses Function.updateFunction(__thiscall) to create a real ECX receiver plus one stack argument. Refuses to overwrite an existing signature unless replace_existing=true, and rolls back if Ghidra does not actually place this in ECX."},
+                        {"path": "/materialize_ecx_thiscall_receiver", "params": {"function_address": "hex str", "this_type": "pointer type", "evidence_instruction_address": "required hex instruction address with [ECX+offset] or MOV-reg,ECX alias"}, "description": "[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] POST: safely repair a proven zero-stack-argument x86 ECX-receiver method. Requires a nominated direct receiver-derived access, permits only a simple MOV reg,ECX alias, proves every RET has zero cleanup, then creates exactly __thiscall(this). Refuses any existing signature and rolls back unless Ghidra places this in ECX."},
                         {"path": "/retype_variable_at", "params": {"function_address": "hex str", "instruction_address": "hex str", "new_type": "str", "side": "'output' (default) | 'input'", "input_index": "int (0), only for side=input"}, "description": "POST: retype the HighVariable touched by the pcode op AT a specific instruction address, instead of by current (renumbering-prone) variable name. side=output retypes the variable ASSIGNED at that instruction (the common case: 'X = alloc_something(...)'); side=input+input_index retypes an argument being READ/PASSED there instead."},
                         {"path": "/create_function", "params": {"address": "hex str", "name": "str (optional)"}, "description": "Create function at address"},
                         {"path": "/delete_function", "params": {"address": "hex str, EXACT entry point"}, "description": "POST: remove the Function whose entry point is exactly `address`, leaving instructions/bytes intact (FunctionManager.removeFunction). Refuses if the address is only INSIDE a function (reports that function's real entry instead). Use to retire a confirmed compiler-artifact funclet, or to REPAIR a Ghidra function-boundary split: delete_function both the truncated entry and its orphaned tail, then create_function at the real (earlier, aligned) entry to recompute one merged body from flow. Reversible: create_function at the same address restores it."},
@@ -8828,6 +8971,9 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                         start_address=p("start_address"),
                         fpu_only=p("fpu_only", "false").lower() == "true"),
             }
+            gate = self.api.architecture_gate(path)
+            if gate is not None:
+                return self._send_json(gate)
             handler = handlers.get(path)
             if handler:
                 return self._send_json(handler())
@@ -8878,7 +9024,8 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                     str(data.get("demangle", "true")).lower() in ("1", "true", "yes"),
                     str(data.get("create_functions", "true")).lower() in ("1", "true", "yes")),
                 "run_script": lambda: self.api.run_script(
-                    data.get("script", ""), data.get("args", "")),
+                    data.get("script", ""), data.get("args", ""),
+                    bool(data.get("read_only", True))),
                 "rename_function_by_address": lambda: self.api.rename_function_by_address(
                     data.get("function_address", ""),
                     data.get("new_name", "")),
@@ -9000,6 +9147,9 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                     data.get("return_type", ""), data.get("param_types", []),
                     data.get("calling_convention", "")),
             }
+            gate = self.api.architecture_gate(path)
+            if gate is not None:
+                return self._send_json(gate)
             handler = handlers.get(path)
             if handler:
                 return self._send_json(handler())

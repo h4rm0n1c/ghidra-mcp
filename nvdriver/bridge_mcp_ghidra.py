@@ -651,7 +651,7 @@ def set_local_variable_type(function_address: str, variable_name: str, new_type:
 def set_this_type(function_address: str, new_type: str, force: bool = False,
                    override_detected_local: bool = False,
                    insert_as_new_parameter: bool = False) -> str:
-    """
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error]
     Set the REAL type of a thiscall function's 'this' parameter.
 
     set_function_prototype (via ApplyFunctionSignatureCmd, a data-type-level
@@ -792,7 +792,7 @@ def materialize_ecx_thiscall_callback(function_address: str, this_type: str,
                                       stack_argument_type: str = "void *",
                                       stack_argument_name: str = "callback_argument",
                                       replace_existing: bool = False) -> str:
-    """Repair a specific, proven parameterless x86 ECX-this callback shape.
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Repair a specific, proven parameterless x86 ECX-this callback shape.
 
     This is not a generic prototype parser. It requires a concrete raw
     instruction in the function that accesses ``[ECX+offset]`` and requires
@@ -822,7 +822,7 @@ def materialize_ecx_thiscall_callback(function_address: str, this_type: str,
 @mcp.tool()
 def materialize_ecx_thiscall_receiver(function_address: str, this_type: str,
                                       evidence_instruction_address: str) -> str:
-    """Repair a proven parameterless x86 ECX-receiver method.
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] Repair a proven parameterless x86 ECX-receiver method.
 
     Requires a nominated memory access based on ECX or on a simple ``MOV
     reg, ECX`` alias, and proves every return is ``ret``/``ret 0``.  It then
@@ -1324,13 +1324,14 @@ def get_stack_depth(address: str) -> dict:
     that comes directly from Ghidra's own stack analysis (authoritative).
     "stack_depth_at_target" is a hand-simulated ESP walk kept only as a
     fallback for instructions Ghidra's own analysis didn't resolve; treat it
-    as best-effort, not ground truth.
+    as best-effort, not ground truth. The walk is 32-bit x86 only: on x86-64
+    it is null and the response carries "simulation": "unsupported ...".
     """
     return safe_get_json("stack_depth", {"address": address})
 
 @mcp.tool()
 def get_abi_summary(address: str) -> dict:
-    """
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error]
     Mechanical calling-convention summary for a function: scans every RET
     in the function body for its stack-purge immediate, and checks the
     opening instructions for ECX (or a direct register alias) used as a
@@ -1467,7 +1468,7 @@ def find_class_ownership_strings(max_functions: int = 5000, max_string_len: int 
 @mcp.tool()
 def classify_function_inventory(name_prefix: str = "FUN_", max_functions: int = 8000,
                                 limit: int = 500, offset: int = 0) -> dict:
-    """
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error]
     Triage the still-unnamed (name_prefix, default "FUN_") function
     inventory into likely-REAL functions vs. likely COMPILER ARTIFACTS, so a
     raw "N unnamed functions" backlog can be re-scoped before budgeting
@@ -1508,7 +1509,7 @@ def classify_function_inventory(name_prefix: str = "FUN_", max_functions: int = 
 
 @mcp.tool()
 def get_allocation_site_info(address: str, lookback: int = 15, lookahead: int = 15) -> dict:
-    """
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error]
     Given the address of a CALL instruction (typically to
     operator_new/malloc or a thunk to one), walks backward within the same
     basic block for the most recent PUSH <immediate> before the call (the
@@ -1547,7 +1548,9 @@ def resolve_call_site_context(address: str, max_args: int = 8, lookback: int = 4
     """
     General version of get_allocation_site_info for ANY call site with
     ANY number of arguments -- resolves both what's being passed IN to a
-    specific CALL and what happens to its return value.
+    specific CALL and what happens to its return value. On x86-64 the
+    arguments are the System V registers RDI, RSI, RDX, RCX, R8, R9, resolved
+    from straight-line code before the call; on 32-bit x86, the PUSH run.
 
     Built to replace the repeated manual cycle of "disassemble a large
     function, eyeball which PUSH feeds which of many calls to the same
@@ -1604,7 +1607,7 @@ def resolve_call_site_context(address: str, max_args: int = 8, lookback: int = 4
 
 @mcp.tool()
 def get_seh_frame_info(address: str) -> dict:
-    """
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error]
     Detects the standard MSVC _except_handler3/_except_handler4 SEH
     prologue idiom at a function's entry (push -1; push <handler>;
     push fs:[0]; mov fs:[0],esp) -- the source of the
@@ -1677,7 +1680,7 @@ def map_function_by_debug_strings(filter_str: str = None, string_addresses: str 
 @mcp.tool()
 def find_thunk_candidates(min_gap_bytes: int = 4, max_gap_bytes: int = 128,
                            max_tail_bytes: int = 6, limit: int = 200) -> dict:
-    """
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error]
     Mechanical scan for undefined vtable-forwarding thunks: gaps between
     defined functions (in executable memory blocks) that analyzeAll() left
     as raw, un-disassembled bytes but which contain the classic COM-wrapper
@@ -1869,15 +1872,17 @@ def list_scripts() -> str:
     return json.dumps(safe_get_json("list_scripts"))
 
 @mcp.tool()
-def run_script(script: str, args: str = "") -> str:
+def run_script(script: str, args: str = "", read_only: bool = True) -> str:
     """
     Compile and run one GhidraScript (Java or Python) from the active
     project's collection against the active program, inside one transaction,
     and return what it printed. `script` is the file name (with or without
     .java), the stage folder name (e.g. "01-mfc-recovery") or a path relative
     to the collection. `args` are space-separated script arguments.
+    `read_only` (default true in the nvdriver variant): the transaction is always
+    rolled back, so the script cannot change the shared analysis database.
     """
-    return safe_post("run_script", {"script": script, "args": args},
+    return safe_post("run_script", {"script": script, "args": args, "read_only": read_only},
                      timeout=LONG_TIMEOUT)
 
 @mcp.tool()
@@ -1922,7 +1927,8 @@ def delete_function(address: str) -> str:
 def find_vtable_candidates(start: str, end: str, min_slots: int = 3) -> dict:
     """Find vtable-shaped pointer runs in an address range without modifying Ghidra.
 
-    Each candidate is a 4-byte-aligned run of at least ``min_slots`` values that
+    Each candidate is a pointer-aligned run (4 or 8 bytes, from the program's
+    pointer size) of at least ``min_slots`` values that
     point exactly to existing function entry points.  ``rtti_seeds`` separately
     reports MSVC RTTI/vftable artifacts already known to Ghidra; RTTI-free tables
     are still returned as ordinary candidates.
@@ -1933,7 +1939,7 @@ def find_vtable_candidates(start: str, end: str, min_slots: int = 3) -> dict:
 
 @mcp.tool()
 def trace_vtable_assignments(function_address: str) -> dict:
-    """List static vtable writes to ``this+0`` in a function's instruction order.
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error] List static vtable writes to ``this+0`` in a function's instruction order.
 
     Tracks ECX-derived ``this`` aliases and direct or one-hop register-loaded
     addresses.  The final reported write is the lexical last assignment, not a
@@ -2145,7 +2151,8 @@ def read_int(address: str, size: int = 4, signed: bool = True) -> str:
 @mcp.tool()
 def read_pointer_array(address: str, count: int = 1) -> dict:
     """
-    Read `count` consecutive 32-bit pointers from memory starting at the
+    Read `count` consecutive pointers (4 bytes on 32-bit programs, 8 bytes on
+    x86-64; taken from the program's pointer size) from memory starting at the
     given address, resolving each pointer value to a named symbol in the
     current program (function name, data label, etc.) when one exists.
 
@@ -2202,7 +2209,7 @@ def read_float_matrix(address: str, row_stride_bytes: int, num_rows: int, row_le
 @mcp.tool()
 def resolve_switch_dispatch(byte_table_addr: str, entry_count: int, jump_table_addr: str,
                              case_value_start: int = 0) -> dict:
-    """
+    """[32-bit x86 MSVC/PE programs only; other architectures get an 'unsupported' error]
     Resolve an MSVC-style switch dispatched via a per-case byte index
     table feeding a pointer jump table (the
     `MOV AL,[EDX+byte_table]; JMP [EAX*4+jump_table]` pattern for a dense
