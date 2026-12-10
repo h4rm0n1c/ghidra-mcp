@@ -9,7 +9,8 @@
       "import_roots": [
         "/path/to/nvdriver-re/reference"
       ],
-      "default_program": "/nv-kernel-580.178.04.o"
+      "default_program": "/nv-kernel-580.178.04.o",
+      "scripts": "/path/to/nvdriver-re/runtime/scripts"
     }
   }
 }

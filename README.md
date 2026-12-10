@@ -1,6 +1,6 @@
 # ghidra-mcp
 
-Three MCP server implementations for headless Ghidra. Each one has two parts:
+Four MCP server implementations for headless Ghidra. Each one has two parts:
 
 - `ghidra_headless_server.py` starts Ghidra's JVM through PyGhidra, opens a
   Ghidra project and serves a REST API.
@@ -15,6 +15,7 @@ GhidraMCP plugin API, and the server adds many more endpoints.
 | `flextalk/` | `ghidra-mcp` | 8080 | First implementation, made for the FlexTalk TTS reverse-engineering project. Single project. |
 | `creatures/` | `ghidra-mcp-2` | 8082 | Isolated second instance, made for the Creatures reverse-engineering work. Multi-project (`projects.json`), program import, map-file symbols, GhidraScript runs, capability catalog, x86/MSVC tools (vtables, ECX/thiscall receivers, SEH, x87 stack, switch dispatch). |
 | `classic-mac/` | `oldmac-re` | 8084 | Classic Macintosh 68k variant. Merged from the two other servers (see `merge-manifest.json`), with x86-only tools removed and Mac resource-fork tools added. Includes the `ClassicMacLoader` Ghidra extension. |
+| `nvdriver/` | `ghidra-mcp-nvdriver` | 8086 (MCP 8087) | Derived from `creatures/` for the nvdriver work: x86-64 ELF (System V AMD64) kernel objects. MSVC 32-bit tools are reported as unsupported on other architectures. Read-only `run_script` by default, `ScanDisplacement` script, regression tests. See `nvdriver/README.md`. |
 
 ## Requirements
 

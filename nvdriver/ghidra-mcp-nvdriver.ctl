@@ -2,7 +2,7 @@
 set -eu
 umask 077
 
-case_dir=/home/harri/macbook-air-debian/nvdriver-re
+case_dir=${NVDRIVER_RE_DIR:?set NVDRIVER_RE_DIR to the case directory}
 runtime=$case_dir/runtime
 state=$case_dir/state
 python=$case_dir/venv/bin/python
@@ -11,7 +11,7 @@ bridge=$runtime/serve_mcp.py
 backend_url=http://127.0.0.1:8086
 mcp_url=http://127.0.0.1:8087
 
-export GHIDRA_INSTALL_DIR=/opt/ghidra_12.1_PUBLIC
+export GHIDRA_INSTALL_DIR=${GHIDRA_INSTALL_DIR:-/opt/ghidra_12.1_PUBLIC}
 export GHIDRA_MCP_INSTANCE_NAME=ghidra-mcp-nvdriver
 export GHIDRA_MCP_PROJECTS_FILE=$runtime/projects.json
 export XDG_CONFIG_HOME=$state/config XDG_CACHE_HOME=$state/cache XDG_DATA_HOME=$state/data
