@@ -110,6 +110,14 @@ x86-64 one by one. Check results against the disassembly.
 runs in a transaction that is always rolled back, so it cannot change the
 database. Use `read_only=false` only on a disposable project copy.
 
+### No save without changes
+
+The creatures server saves the program when it releases it (shutdown,
+program or project switch). Ghidra writes a new database version on that
+save even when nothing changed, so each restart rewrote the project. This
+variant saves only when `program.isChanged()` is true. Intentional writes
+are still saved (auto-save every 10 writes, `save`, release).
+
 ### scripts/
 
 `ScanDisplacement.java <displacement> [limit]` lists every instruction with a
@@ -152,5 +160,8 @@ retpoline (`-mindirect-branch=thunk-extern`) x86-64 ELF object.
 program (it tests rollback and commit). Do not copy it to a real project's
 script folder.
 
-Results on 2026-12-10: 25/25 pass. The baseline (07e6dfe) passes 13/25; the
-architecture and read-only checks fail there.
+The last check stops the server, starts it again with the program open,
+makes read-only calls, stops it and compares the project file hashes.
+
+Results on 2026-12-10: 26/26 pass. The baseline (07e6dfe) passes 13/26; the
+architecture, read-only script and unchanged-on-restart checks fail there.

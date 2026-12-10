@@ -208,8 +208,14 @@ class GhidraAPI:
         """Save and release the active program, if any."""
         if self._program is None:
             return
+        # Save only real changes. DomainFile.save writes a new database
+        # version even when nothing changed, so an unconditional save would
+        # rewrite a read-only project on every restart or program switch.
         try:
-            self._do_save()
+            if self._program.isChanged():
+                self._do_save()
+            else:
+                logger.info("Program unchanged; release without save")
         except Exception:
             logger.exception("Save before releasing program failed")
         try:
@@ -9265,7 +9271,7 @@ def main():
         # Save synchronously right here instead, then hard-exit.
         try:
             api.close_projects()
-            logger.info("Saved on shutdown")
+            logger.info("Closed on shutdown (saved only if changed)")
         except Exception:
             logger.exception("Save on shutdown failed")
         os._exit(0)
@@ -9284,7 +9290,7 @@ def main():
         # multiple of _AUTO_SAVE_INTERVAL.
         try:
             api.close_projects()
-            logger.info("Saved on shutdown")
+            logger.info("Closed on shutdown (saved only if changed)")
         except Exception:
             logger.exception("Save on shutdown failed")
         # Give JVM and decompile children time to exit cleanly

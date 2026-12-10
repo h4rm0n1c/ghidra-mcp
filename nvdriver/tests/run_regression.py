@@ -11,6 +11,7 @@ Usage: GHIDRA_INSTALL_DIR=/opt/ghidra_12.1_PUBLIC python tests/run_regression.py
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -114,10 +115,9 @@ def run(args):
         "JAVA_TOOL_OPTIONS": f"-Duser.home={os.path.join(state, 'home')} -Xmx2g",
     })
     log = open(os.path.join(work, "server.log"), "w")
-    backend = subprocess.Popen([args.python, os.path.join(VARIANT, "ghidra_headless_server.py"),
-                                "--port", str(args.port), "--project-dir", project_dir,
-                                "--project-name", "fixture"],
-                               cwd=VARIANT, env=env, stdout=log, stderr=subprocess.STDOUT)
+    backend_cmd = [args.python, os.path.join(VARIANT, "ghidra_headless_server.py"),
+                   "--port", str(args.port), "--project-dir", project_dir, "--project-name", "fixture"]
+    backend = subprocess.Popen(backend_cmd, cwd=VARIANT, env=env, stdout=log, stderr=subprocess.STDOUT)
     bridge = None
     srv = Server(f"http://127.0.0.1:{args.port}")
     try:
@@ -221,9 +221,38 @@ def run(args):
                                    "--port", str(args.mcp_port)],
                                   cwd=VARIANT, env=env, stdout=log, stderr=subprocess.STDOUT)
         check_mcp(args)
+
+        # A fresh open, read-only use and shutdown must not write a new
+        # database version (the shared project is read-only). Open the
+        # program by default as the live registry does; one settling cycle
+        # first, because the first reopen after creation rewrites the
+        # project index.
+        bridge.send_signal(signal.SIGTERM)
+        bridge.wait(60)
+        bridge = None
+        backend.send_signal(signal.SIGTERM)
+        backend.wait(120)
+        projects["projects"]["fixture"]["default_program"] = "/fixture_x86_64_retpoline.o"
+        with open(projects_file, "w") as f:
+            json.dump(projects, f)
+        for cycle in ("settle", "measure"):
+            before = project_hashes(project_dir)
+            backend = subprocess.Popen(backend_cmd, cwd=VARIANT, env=env, stdout=log, stderr=subprocess.STDOUT)
+            reopened = wait_ready(srv, 300)
+            listed = srv.get("list_programs") if reopened else {}
+            decompiled = srv.get("decompile_function", name="call_method") if reopened else {}
+            backend.send_signal(signal.SIGTERM)
+            backend.wait(120)
+            after = project_hashes(project_dir)
+        active = [p.get("path") for p in listed.get("programs", []) if p.get("active")]
+        check("reopen with read-only use leaves the program database unchanged",
+              reopened and before and before == after and active == ["/fixture_x86_64_retpoline.o"]
+              and "call_method" in json.dumps(decompiled),
+              json.dumps({"active": active,
+                          "changed": sorted(set(before.items()) ^ set(after.items()))})[:400])
     finally:
         for proc in (bridge, backend):
-            if proc is not None:
+            if proc is not None and proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)
                 try:
                     proc.wait(60)
@@ -234,6 +263,19 @@ def run(args):
             print(f"work directory kept: {work}")
         else:
             shutil.rmtree(work, ignore_errors=True)
+
+
+def project_hashes(project_dir):
+    """SHA-256 of the project files, without lock files and Ghidra temp files."""
+    hashes = {}
+    for root, _, files in os.walk(project_dir):
+        for name in files:
+            if ".lock" in name or (name.startswith("tmp") and name.endswith(".ps")):
+                continue
+            path = os.path.join(root, name)
+            with open(path, "rb") as f:
+                hashes[os.path.relpath(path, project_dir)] = hashlib.sha256(f.read()).hexdigest()
+    return hashes
 
 
 def lines_of(srv, displacement):
