@@ -1,5 +1,5 @@
-/* x86-64 ELF fixture for the nvdriver Ghidra MCP variant tests. Compiled as a
- * relocatable object, like nv-kernel.o. Shapes it exercises:
+/* x86-64 ELF fixture for the nvdriver/ variant tests. Compiled as a
+ * relocatable object, like a Linux kernel object. Shapes it exercises:
  *  - a binder storing function addresses into a method table at +0x470
  *  - calls through [obj + 0x470] with constant System V arguments
  *  - a global table of 8-byte function pointers

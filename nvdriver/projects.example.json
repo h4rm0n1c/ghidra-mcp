@@ -2,15 +2,15 @@
   "default": "nvdriver",
   "projects": {
     "nvdriver": {
-      "description": "NVIDIA 580.178.04 stock Linux RM, GM107 clocking",
-      "dir": "/path/to/nvdriver-re/ghidra",
+      "description": "x86-64 Linux ELF objects (kernel objects, modules, executables)",
+      "dir": "/path/to/case/ghidra",
       "name": "nvdriver",
       "create": true,
       "import_roots": [
-        "/path/to/nvdriver-re/reference"
+        "/path/to/case/binaries"
       ],
-      "default_program": "/nv-kernel-580.178.04.o",
-      "scripts": "/path/to/nvdriver-re/runtime/scripts"
+      "default_program": "/example.o",
+      "scripts": "/path/to/case/runtime/scripts"
     }
   }
 }

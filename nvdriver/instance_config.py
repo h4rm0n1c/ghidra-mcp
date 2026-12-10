@@ -1,13 +1,13 @@
-"""Configuration defaults for the isolated ghidra-mcp-2 instance.
+"""Configuration defaults for the x86-64 ELF (nvdriver) instance.
 
-Every value can be overridden by the ghidra-mcp-2 init unit.  Nothing in this
-module refers to the original Voxtalk project or its runtime paths.
+Set the GHIDRA_MCP_* environment variables to change each value. The control
+script ghidra-mcp-nvdriver.ctl sets them.
 """
 
 import os
 
-INSTANCE_NAME = os.environ.get("GHIDRA_MCP_INSTANCE_NAME", "ghidra-mcp-2")
-PROJECT_DIR = os.environ.get("GHIDRA_MCP_PROJECT_DIR", "/home/harri/ghidra_projects_2")
+INSTANCE_NAME = os.environ.get("GHIDRA_MCP_INSTANCE_NAME", "ghidra-mcp-nvdriver")
+PROJECT_DIR = os.environ.get("GHIDRA_MCP_PROJECT_DIR", os.path.expanduser("~/ghidra_projects"))
 PROJECT_NAME = os.environ.get("GHIDRA_MCP_PROJECT_NAME", "GhidraMCP2")
 DEFAULT_PROGRAM_PATH = os.environ.get("GHIDRA_MCP_DEFAULT_PROGRAM", "")
 DEFAULT_CATEGORY = os.environ.get("GHIDRA_MCP_DEFAULT_CATEGORY", "Types")

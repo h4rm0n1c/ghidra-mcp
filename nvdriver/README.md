@@ -1,13 +1,18 @@
 # nvdriver/
 
-Ghidra MCP variant for the nvdriver reverse-engineering work. It analyses
-the NVIDIA Linux kernel objects (`nv-kernel-*.o`): x86-64 ELF relocatable
-objects that use the System V AMD64 ABI. Kernel builds call through
-retpoline thunks (`__x86_indirect_thunk_*`).
+Ghidra MCP server for x86-64 Linux ELF programs. Use it for relocatable
+objects, kernel modules and executables that use the System V AMD64 ABI. It
+also identifies indirect calls through kernel retpoline thunks
+(`__x86_indirect_thunk_*`).
 
-This variant is derived from `creatures/` at f1cbf63. Commit 07e6dfe is the
-baseline: exact copies of the files that ran before this maintenance pass.
-`BASELINE.sha256` lists their hashes. The other variants are not changed.
+This variant was developed and validated during the nvdriver project
+(reverse engineering of a Linux GPU kernel object). The folder name and the
+instance name come from that project. The tools are not specific to it.
+
+The variant is derived from `creatures/` at f1cbf63. Commit 07e6dfe is the
+baseline: exact copies of the files of the first running instance.
+`BASELINE.sha256` lists their hashes. The changes after the baseline are in
+the commits that follow it.
 
 ## Instance
 
@@ -41,7 +46,7 @@ $NVDRIVER_RE_DIR/
 ```
 
 ```sh
-NVDRIVER_RE_DIR=/path/to/nvdriver-re ./ghidra-mcp-nvdriver.ctl start|stop|restart|status
+NVDRIVER_RE_DIR=/path/to/case ./ghidra-mcp-nvdriver.ctl start|stop|restart|status
 ```
 
 The script sets `user.home` and the XDG directories inside `state/`, so the
@@ -55,7 +60,7 @@ The `scripts` key sets the GhidraScript folder for `run_script` and
 
 ## Client configuration
 
-Claude Code (user scope):
+Claude Code:
 
 ```sh
 claude mcp add --scope user --transport http ghidra-mcp-nvdriver http://127.0.0.1:8087/mcp
