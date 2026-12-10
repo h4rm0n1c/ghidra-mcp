@@ -1,0 +1,16 @@
+{
+  "default": "nvdriver",
+  "projects": {
+    "nvdriver": {
+      "description": "x86-64 Linux ELF objects (kernel objects, modules, executables)",
+      "dir": "/path/to/case/ghidra",
+      "name": "nvdriver",
+      "create": true,
+      "import_roots": [
+        "/path/to/case/binaries"
+      ],
+      "default_program": "/example.o",
+      "scripts": "/path/to/case/runtime/scripts"
+    }
+  }
+}
