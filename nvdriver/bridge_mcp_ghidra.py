@@ -52,6 +52,7 @@ def safe_get(endpoint: str, params: dict = None) -> list:
 def safe_post(endpoint: str, data: dict | str, timeout: int = 30) -> str:
     if busy := decompile_jobs.busy():
         return json.dumps(busy)
+    decompile_jobs.invalidate()  # a POST may change the program
     try:
         url = urljoin(ghidra_server_url, endpoint)
         if isinstance(data, dict):
@@ -70,6 +71,7 @@ def safe_post_json(endpoint: str, data: dict) -> str:
     """POST with JSON body instead of form-encoded."""
     if busy := decompile_jobs.busy():
         return json.dumps(busy)
+    decompile_jobs.invalidate()  # a POST may change the program
     try:
         url = urljoin(ghidra_server_url, endpoint)
         response = requests.post(url, json=data, timeout=30)
@@ -281,8 +283,9 @@ def decompile_function(name: str, offset: int = 0, limit: int = 0) -> dict:
     """Start an exact-name decompile and return a job ID immediately.
 
     Retrieve output with get_decompile_job. Offset and limit select output
-    lines; zero limit returns all lines. If accepted is false, the returned
-    ID belongs to the already-running job and this request was not started.
+    lines; zero limit returns all lines. Requests are queued and run one at a
+    time; each gets its own job ID (status queued, running, completed or failed),
+    and an identical request shares the existing job or its cached result.
     """
     return decompile_jobs.start(ghidra_server_url, {"name": name}, offset, limit)
 
@@ -451,8 +454,9 @@ def decompile_function_by_address(address: str, offset: int = 0, limit: int = 0)
     """Start a decompile by address and return a job ID immediately.
 
     Retrieve output with get_decompile_job. Offset and limit select output
-    lines; zero limit returns all lines. If accepted is false, the returned
-    ID belongs to the already-running job and this request was not started.
+    lines; zero limit returns all lines. Requests are queued and run one at a
+    time; each gets its own job ID (status queued, running, completed or failed),
+    and an identical request shares the existing job or its cached result.
     """
     return decompile_jobs.start(ghidra_server_url, {"address": address}, offset, limit)
 

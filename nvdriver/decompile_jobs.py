@@ -1,82 +1,144 @@
-"""Track the dedicated backend's single active decompile."""
+"""Decompile jobs on the dedicated backend: one at a time, queued, cached.
 
+The headless backend decompiles one function at a time. Several MCP clients (parallel agents) share it, so:
+
+- a decompile request is queued (FIFO, one worker thread) and always gets its own job ID; an identical request
+  (same target, offset and limit) that is queued, running or completed returns that job instead of starting a
+  second one;
+- completed results are reused until the program may have changed: any write call (`invalidate()`, called by
+  the bridge on every POST) stops them being reused;
+- other backend calls do not fail while a decompile runs: `busy()` waits for the backend to become free, up to
+  `wait_seconds`, and only then reports it busy.
+"""
+
+from collections import OrderedDict, deque
 from concurrent.futures import Future
-from threading import Lock, Thread
+from threading import Condition, Thread
 from time import monotonic
 from urllib.parse import urljoin
 from uuid import uuid4
 
 import requests
 
+MAX_JOBS = 64          # job records kept for status queries and reuse
+MAX_QUEUE = 32         # queued (not yet running) decompiles
+WAIT_SECONDS = 60.0    # how long another call waits for running and queued decompiles
+
 
 class DecompileJobs:
-    def __init__(self):
-        self._lock = Lock()
-        self._jobs = {}
+    def __init__(self, wait_seconds=WAIT_SECONDS):
+        self._cv = Condition()
+        self._jobs = OrderedDict()   # job_id -> [key, target, queued_at, started_at, Future]
+        self._by_key = {}            # key -> job_id whose result a new identical request may share
+        self._queue = deque()        # (job_id, offset, limit) not yet started
         self._active = None
+        self._backend = None
+        self._wait = wait_seconds
+        self._worker = None
+
+    @staticmethod
+    def _key(target, offset, limit):
+        return (tuple(sorted(target.items())), int(offset or 0), int(limit or 0))
 
     def start(self, backend, target, offset, limit):
-        with self._lock:
-            if self._active is not None:
-                return {"accepted": False, **self._snapshot(self._active)}
+        key = self._key(target, offset, limit)
+        with self._cv:
+            same = self._by_key.get(key)
+            if same in self._jobs:
+                fut = self._jobs[same][4]
+                if not fut.done() or "error" not in fut.result()[1]:
+                    return {"accepted": True, "shared": True, **self._snapshot(same)}
+            if len(self._queue) >= MAX_QUEUE:
+                return {"accepted": False, "error": "decompile queue full (%d waiting)" % len(self._queue),
+                        "queued": len(self._queue)}
             job_id = uuid4().hex
-            result = Future()
-            self._jobs[job_id] = (target, monotonic(), result)
-            if len(self._jobs) > 32:
-                self._jobs.pop(next(iter(self._jobs)))
-            self._active = job_id
-            Thread(
-                target=self._run,
-                args=(job_id, backend, target, offset, limit, result),
-                daemon=True,
-                name="ghidra-decompile",
-            ).start()
+            self._jobs[job_id] = [key, target, monotonic(), None, Future()]
+            self._by_key[key] = job_id
+            self._trim()
+            self._queue.append((job_id, offset, limit))
+            self._backend = backend
+            if self._worker is None:
+                self._worker = Thread(target=self._drain, daemon=True, name="ghidra-decompile")
+                self._worker.start()
             return {"accepted": True, **self._snapshot(job_id)}
 
-    def _run(self, job_id, backend, target, offset, limit, result):
-        try:
-            response = requests.get(
-                urljoin(backend, "decompile_function"),
-                params={**target, "offset": offset, "limit": limit},
-                timeout=(5, None),
-            )
-            response.raise_for_status()
-            payload = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            payload = {"error": str(exc)}
-        with self._lock:
-            result.set_result((monotonic(), payload))
-            self._active = None
+    def _trim(self):
+        while len(self._jobs) > MAX_JOBS:
+            old, rec = next(iter(self._jobs.items()))
+            if not rec[4].done():
+                return
+            self._jobs.pop(old)
+            if self._by_key.get(rec[0]) == old:
+                self._by_key.pop(rec[0])
+
+    def _drain(self):
+        while True:
+            with self._cv:
+                if not self._queue:
+                    self._worker = None
+                    return
+                job_id, offset, limit = self._queue.popleft()
+                rec = self._jobs[job_id]
+                rec[3] = monotonic()
+                self._active = job_id
+                backend, target = self._backend, rec[1]
+            try:
+                response = requests.get(urljoin(backend, "decompile_function"),
+                                        params={**target, "offset": offset, "limit": limit}, timeout=(5, None))
+                response.raise_for_status()
+                payload = response.json()
+            except (requests.RequestException, ValueError) as exc:
+                payload = {"error": str(exc)}
+            with self._cv:
+                rec[4].set_result((monotonic(), payload))
+                self._active = None
+                self._cv.notify_all()
 
     def _snapshot(self, job_id):
-        target, started, result = self._jobs[job_id]
-        if result.done():
-            finished, payload = result.result()
+        _key, target, queued, started, fut = self._jobs[job_id]
+        if fut.done():
+            finished, payload = fut.result()
             state = "failed" if "error" in payload else "completed"
+            elapsed = finished - (started or queued)
+        elif started is None:
+            state, payload, elapsed = "queued", None, monotonic() - queued
         else:
-            finished, payload, state = monotonic(), {}, "running"
-        return {
-            "job_id": job_id,
-            "status": state,
-            "target": target,
-            "elapsed_seconds": round(finished - started, 1),
-            "result": payload if state != "running" else None,
-        }
+            state, payload, elapsed = "running", None, monotonic() - started
+        out = {"job_id": job_id, "status": state, "target": target, "elapsed_seconds": round(elapsed, 1),
+               "result": payload}
+        if state == "queued":
+            ids = [j for j, _o, _l in self._queue]
+            out["queue_position"] = ids.index(job_id) + 1 if job_id in ids else None
+        return out
 
     def status(self, job_id=None):
-        with self._lock:
+        with self._cv:
             job_id = job_id or self._active
             if job_id is None:
-                return {"status": "idle"}
+                return {"status": "idle", "queued": len(self._queue)}
             if job_id not in self._jobs:
                 return {"status": "unknown", "job_id": job_id}
             return self._snapshot(job_id)
 
+    def invalidate(self):
+        """The program may have changed (a write call): completed results are no longer shared with new
+        requests. Queued and running jobs are kept; their callers asked before the change."""
+        with self._cv:
+            for key, job_id in list(self._by_key.items()):
+                rec = self._jobs.get(job_id)
+                if rec is None or rec[4].done():
+                    self._by_key.pop(key)
+
     def busy(self):
-        with self._lock:
-            if self._active is None:
-                return None
-            return {
-                "error": "Ghidra is running a decompile",
-                **self._snapshot(self._active),
-            }
+        """None when no decompile is running or queued; otherwise wait up to wait_seconds, then report busy."""
+        deadline = monotonic() + self._wait
+        with self._cv:
+            while self._active is not None or self._queue:
+                left = deadline - monotonic()
+                if left <= 0:
+                    out = {"error": "Ghidra is running a decompile", "queued": len(self._queue)}
+                    if self._active is not None:
+                        out.update(self._snapshot(self._active))
+                    return out
+                self._cv.wait(left)
+            return None
