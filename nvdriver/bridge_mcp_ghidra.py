@@ -8,15 +8,18 @@
 
 import sys
 import json
+import os
+import time
 import requests
 import argparse
 import logging
 from urllib.parse import urljoin
 
 from mcp.server.fastmcp import FastMCP
-from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME
+from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME, VBIOS_LAB_DIR
 from capability_catalog import catalog
 from decompile_jobs import DecompileJobs
+import nv_analysis
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8082/"
 
@@ -470,6 +473,123 @@ def get_decompile_job(job_id: str | None = None) -> dict:
     constants, or the error from a failed job.
     """
     return decompile_jobs.status(job_id)
+
+
+_NV_KNOWLEDGE = None
+
+
+def _nv_knowledge():
+    global _NV_KNOWLEDGE
+    if _NV_KNOWLEDGE is None:
+        _NV_KNOWLEDGE = nv_analysis.VbiosKnowledge(VBIOS_LAB_DIR)
+    return _NV_KNOWLEDGE
+
+
+def _nv_get_text(target: dict) -> dict:
+    started = decompile_jobs.start(ghidra_server_url, target, 0, 0)
+    if not started.get("accepted"):
+        return started
+    return nv_analysis.wait_job(decompile_jobs, started["job_id"])
+
+
+def _normal_address(address: str) -> str:
+    value = str(address or "")
+    return value if value.startswith("0x") else ("0x" + value if value and all(c in "0123456789abcdefABCDEF" for c in value) else value)
+
+
+def _nv_result(target: dict) -> dict:
+    try:
+        knowledge = _nv_knowledge()
+    except Exception as exc:
+        return {"error": str(exc)}
+    raw = _nv_get_text(target)
+    if "error" in raw:
+        return raw
+    code = raw.get("decompiled", "")
+    function = raw.get("name") or target.get("name") or raw.get("address") or "unknown"
+    return nv_analysis.annotate(code, function, knowledge)
+
+
+@mcp.tool()
+def nv_decompile(name: str = "", address: str = "") -> dict:
+    """Decompile and mechanically annotate NVIDIA patterns from configured vbios-lab data.
+
+    Set GHIDRA_MCP_VBIOS_LAB_DIR to enable this opt-in tool. It returns
+    decompile text, provenance-bearing facts, and opacity counts.
+    """
+    if bool(name) == bool(address):
+        return {"error": "provide exactly one of name or address"}
+    return _nv_result({"name": name} if name else {"address": address})
+
+
+@mcp.tool()
+def nv_opacity(functions: list[str] | str) -> dict:
+    """Rank one or more NVIDIA functions by unresolved decompiler opacity."""
+    names = [functions] if isinstance(functions, str) else list(functions)
+    if not names:
+        return {"error": "provide at least one function name or address"}
+    rows = []
+    for target in names:
+        query = {"name": target} if not target.lower().startswith("0x") else {"address": target}
+        result = _nv_result(query)
+        rows.append({"function": target, "opacity_before": result.get("opacity_before", {}),
+                     "opacity_after": result.get("opacity", {}), "opacity": result.get("opacity", {}),
+                     "facts": result.get("facts", []), "error": result.get("error")})
+    return {"functions": sorted(rows, key=lambda row: row["opacity"].get("total", 10**9), reverse=True),
+            "metric": "heuristic pattern counts; review facts and provenance"}
+
+
+@mcp.tool()
+def nv_apply(functions: list[str] | str, dry_run: bool = True) -> dict:
+    """Prepare or persist NVIDIA knowledge as plate comments; writes default off.
+
+    Non-dry execution writes comments to the active project and appends a
+    JSONL audit record at GHIDRA_MCP_NV_APPLY_LEDGER (default under user state).
+    """
+    names = [functions] if isinstance(functions, str) else list(functions)
+    try:
+        knowledge = _nv_knowledge()
+    except Exception as exc:
+        return {"error": str(exc), "dry_run": dry_run}
+    planned, comments = [], []
+    for target in names:
+        query = {"name": target} if not target.lower().startswith("0x") else {"address": target}
+        raw = _nv_get_text(query)
+        if "error" in raw:
+            planned.append({"function": target, "error": raw["error"]})
+            continue
+        function = raw.get("name") or target
+        decompiled = raw.get("decompiled", "")
+        annotated = nv_analysis.annotate(decompiled, function, knowledge)
+        comment = annotated["decompile"][len(decompiled):].strip()
+        address = _normal_address(raw.get("address") or (target if target.startswith("0x") else ""))
+        item = {"function": function, "address": address, "comment": comment,
+                "facts": annotated["facts"], "opacity": annotated["opacity"]}
+        planned.append(item)
+        if address and comment:
+            comments.append({"address": address, "comment": item["comment"], "type": "plate"})
+    if dry_run:
+        return {"dry_run": True, "planned": planned, "writes": len(comments)}
+    if any(not item.get("address") for item in planned if not item.get("error")):
+        return {"error": "could not resolve every function entry address; no comments written", "planned": planned}
+    if len(comments) > 100:
+        return {"error": "one nv_apply batch is limited to 100 comments; no comments written", "planned": planned}
+    if not comments:
+        return {"dry_run": False, "write_result": {"result": "no resolved facts; no comments written"},
+                "ledger_written": False, "planned": planned}
+    result = safe_post_json_result("batch_set_comments", {"comments": comments}) if comments else {"result": "no resolved facts"}
+    if "error" in result or result.get("isError"):
+        return {"dry_run": False, "write_result": result, "ledger_written": False}
+    ledger = os.environ.get("GHIDRA_MCP_NV_APPLY_LEDGER", os.path.join(os.path.expanduser("~/.local/state"), "ghidra-mcp-nvdriver", "nv-apply.jsonl"))
+    os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
+    try:
+        with open(ledger, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"timestamp": time.time(), "comments": comments,
+                                     "planned": planned, "result": result}, sort_keys=True) + "\n")
+    except OSError as exc:
+        return {"dry_run": False, "write_result": result, "ledger": ledger,
+                "ledger_written": False, "ledger_error": str(exc)}
+    return {"dry_run": False, "write_result": result, "ledger": ledger, "ledger_written": True}
 
 @mcp.tool()
 def disassemble_function(address: str, offset: int = 0, limit: int = 50,

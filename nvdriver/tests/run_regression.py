@@ -110,6 +110,7 @@ def run(args):
         "JAVA_HOME": args.java_home,
         "GHIDRA_MCP_INSTANCE_NAME": "ghidra-mcp-nvdriver-test",
         "GHIDRA_MCP_PROJECTS_FILE": projects_file,
+        "GHIDRA_MCP_VBIOS_LAB_DIR": "",
         "XDG_CONFIG_HOME": os.path.join(state, "config"), "XDG_CACHE_HOME": os.path.join(state, "cache"),
         "XDG_DATA_HOME": os.path.join(state, "data"),
         "JAVA_TOOL_OPTIONS": f"-Duser.home={os.path.join(state, 'home')} -Xmx2g",
@@ -309,16 +310,20 @@ def check_mcp(args):
                         tools = await session.list_tools()
                         names = {t.name for t in tools.tools}
                         result = await session.call_tool("list_functions", {"offset": 0, "limit": 5})
-                        return names, result
+                        nv_result = await session.call_tool("nv_decompile", {"name": "synthetic_function"})
+                        return names, result, nv_result
             except Exception:
                 await asyncio.sleep(2)
-        return None, None
+        return None, None, None
 
-    names, result = asyncio.run(go())
-    check("MCP bridge lists tools", bool(names) and "run_script" in names and "resolve_call_site_context" in names,
+    names, result, nv_result = asyncio.run(go())
+    nv_tools = {"nv_decompile", "nv_opacity", "nv_apply"}
+    check("MCP bridge lists tools", bool(names) and "run_script" in names and "resolve_call_site_context" in names and nv_tools <= names,
           str(sorted(names or []))[:300])
     text = "".join(getattr(c, "text", "") for c in (result.content if result else []))
     check("MCP bridge read-only tool call", "impl" in text or "bind" in text, text[:300])
+    nv_text = "".join(getattr(c, "text", "") for c in (nv_result.content if nv_result else []))
+    check("NVIDIA analysis is disabled without vbios-lab config", "disabled" in nv_text, nv_text[:300])
 
 
 if __name__ == "__main__":

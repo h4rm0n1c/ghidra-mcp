@@ -60,6 +60,19 @@ The `scripts` key sets the GhidraScript folder for `run_script` and
 
 ## Client configuration
 
+### Optional NVIDIA analysis layer
+
+The NVIDIA-specific `nv_decompile`, `nv_opacity`, and `nv_apply` tools are
+disabled by default. To enable them, set `GHIDRA_MCP_VBIOS_LAB_DIR` to the
+root of a configured vbios-lab checkout before starting the bridge. The
+adapter reads its knowledge at runtime and does not copy that data into this
+repository. `nv_apply` defaults to `dry_run=true`; non-dry runs write plate
+comments and append a JSONL ledger to
+`~/.local/state/ghidra-mcp-nvdriver/nv-apply.jsonl`, overridable with
+`GHIDRA_MCP_NV_APPLY_LEDGER`. Opacity is a pattern-based triage metric; a
+matched GPU child offset does not prove that every expression using that
+offset has a GPU receiver. Review per-fact provenance and chip disagreement.
+
 Claude Code:
 
 ```sh
