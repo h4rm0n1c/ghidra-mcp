@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 CHILD_DEREF = re.compile(r"\*\s*\(\s*(?:u?long|u?int|u?short|u?char|byte|undefined\d+|void\s*\*)\s*\*?\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
-FIELD_DEREF = re.compile(r"\*\s*\(\s*(?:u?long|u?int|u?short|u?char|byte|undefined\d+|void\s*\*)\s*\*?\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
+FIELD_DEREF = CHILD_DEREF
 INDIRECT_CALL = re.compile(r"\(\*\*?\s*\(\s*code\s*\*\*\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)\s*\)\s*\(")
 HEX = re.compile(r"(?<![\w])0x[0-9a-fA-F]{3,}(?![\w])")
 
@@ -18,6 +18,22 @@ FUNCTION_RECEIVERS = {
     "_nv040294rm": {"param_2": "KernelFifo"},
 }
 
+PLATE_START = "<!-- nvdriver-analysis:start -->"
+PLATE_END = "<!-- nvdriver-analysis:end -->"
+
+
+def merge_plate_comment(previous, generated, replace_existing=False):
+    """Preserve existing plate text and replace only this tool's marked section."""
+    if replace_existing:
+        return generated
+    section = f"{PLATE_START}\n{generated}\n{PLATE_END}"
+    previous = previous or ""
+    if PLATE_START in previous and PLATE_END in previous:
+        prefix, tail = previous.split(PLATE_START, 1)
+        _, suffix = tail.split(PLATE_END, 1)
+        return prefix + section + suffix
+    return previous.rstrip() + ("\n\n" if previous.strip() else "") + section
+
 class VbiosKnowledge:
     def __init__(self, root=""):
         if not root:
@@ -27,7 +43,7 @@ class VbiosKnowledge:
             raise RuntimeError(f"not a vbios-lab checkout: {self.root}")
         path = str(self.root / "vbioslab")
         if path not in sys.path:
-            sys.path.insert(0, path)
+            sys.path.append(path)
         self.server = importlib.import_module("mcp_server")
         self.nvoc = importlib.import_module("tools_nvoc")
         self.calls = importlib.import_module("tools_callsites")
@@ -98,15 +114,30 @@ def facts_for(text, function, knowledge):
     facts, annotations = [], []
     gpu_matches = [m for m in CHILD_DEREF.finditer(text) if m.group(1) == "param_1"]
     offsets = sorted({int(m.group(2), 0) for m in gpu_matches})
-    children_by_offset = {}
+    children_by_offset, skipped = {}, []
     if offsets:
         try:
             children = _data(knowledge.gpu_children())
             tags = children.get("tags", {})
             by_offset = {}
             for tag, data in tags.items():
-                for child in data.get("children", []):
-                    by_offset.setdefault(int(child.get("gpu_offset", "0"), 0), {})[tag] = child.get("name")
+                for child in (data.get("children", []) if isinstance(data, dict) else []):
+                    if not isinstance(child, dict):
+                        skipped.append({"source": "stock_gpu_children", "chip": tag,
+                                        "reason": "malformed child record", "record": child})
+                        continue
+                    name = child.get("name")
+                    offset = child.get("gpu_offset")
+                    try:
+                        if not name or offset is None:
+                            skipped.append({"source": "stock_gpu_children", "chip": tag,
+                                            "reason": "missing child name or GPU offset", "record": child})
+                            continue
+                        parsed_offset = int(offset, 0) if isinstance(offset, str) else int(offset)
+                        by_offset.setdefault(parsed_offset, {})[tag] = name
+                    except (TypeError, ValueError):
+                        skipped.append({"source": "stock_gpu_children", "chip": tag,
+                                        "reason": "invalid GPU offset", "record": child})
             children_by_offset = by_offset
             annotations.append({"kind": "gpu_children", "offsets": [hex(o) for o in offsets],
                                 "matches": {hex(o): by_offset.get(o, {}) for o in offsets},
@@ -127,15 +158,24 @@ def facts_for(text, function, knowledge):
     unknown_accesses = {}
     verified_receiver_bases = set(aliases)
     assignment = re.compile(r"\b(\w+)\s*=\s*\*\s*\(\s*(?:u?long|u?int|void\s*\*)\s*\*?\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
+    writes = {}
+    write_re = re.compile(r"(?<![=!<>])\b(\w+)\s*(?:\+=|-=|\*=|/=|%=|\|=|&=|\^=|=(?!=)|\+\+|--)" )
+    for line in text.splitlines():
+        for match in write_re.finditer(line):
+            writes[match.group(1)] = writes.get(match.group(1), 0) + 1
+    # A textual decompile does not retain SSA use-def links. Only accept a
+    # local alias when it has one definition in the entire function and that
+    # definition is a direct child load; all other writes invalidate it.
     for line_index, line in enumerate(text.splitlines()):
-        match = assignment.search(line)
-        if match:
-            dest, base, displacement = match.groups()
-            if base == "param_1":
-                names = set(children_by_offset.get(int(displacement, 0), {}).values())
-                aliases[dest] = next(iter(names)) if len(names) == 1 else None
-            else:
-                aliases.pop(dest, None)
+        direct = assignment.search(line)
+        for match in write_re.finditer(line):
+            dest = match.group(1)
+            aliases.pop(dest, None)
+            if direct and direct.group(1) == dest and writes.get(dest) == 1:
+                _, base, displacement = direct.groups()
+                if base == "param_1":
+                    names = {n for n in children_by_offset.get(int(displacement, 0), {}).values() if n}
+                    aliases[dest] = next(iter(names)) if len(names) == 1 else None
         for access in FIELD_DEREF.finditer(line):
             base, displacement = access.groups()
             object_name = "OBJGPU" if base == "param_1" else aliases.get(base)
@@ -150,11 +190,15 @@ def facts_for(text, function, knowledge):
     # intersect on exactly one NVOC class. The receiver conclusion remains [I].
     inferred_receivers = set()
     for base, by_offset in unknown_accesses.items():
+        # A written local can be a transformed, branch-merged, or reused value;
+        # offset uniqueness alone cannot recover its current receiver.
+        if base in writes:
+            continue
         candidates = None
         for offset in sorted(by_offset):
             try:
                 result = _data(knowledge.stock_fields(None, hex(offset)))
-                classes = {row.get("object") for row in result.get("fields", [])
+                classes = {row.get("object") for row in result.get("fields", []) if isinstance(row, dict)
                            if row.get("object") and row.get("source") != "objvbios_map"}
             except Exception:
                 classes = set()
@@ -188,6 +232,12 @@ def facts_for(text, function, knowledge):
         try:
             result = _data(knowledge.stock_fields(object_name, hex(offset)))
             rows = result.get("fields", [])
+            rows = rows if isinstance(rows, list) else []
+            for row in rows:
+                if not isinstance(row, dict) or not row.get("name"):
+                    skipped.append({"source": "stock_fields", "object": object_name, "offset": hex(offset),
+                                    "reason": "malformed or unnamed field record", "record": row})
+            rows = [row for row in rows if isinstance(row, dict) and row.get("name")]
             fact = {"kind": "object_field", "object": object_name, "offset": hex(offset),
                     "fields": rows, "resolved": bool(rows),
                     "receiver_bases": sorted(bases),
@@ -218,7 +268,12 @@ def facts_for(text, function, knowledge):
                 continue
             try:
                 result = _data(knowledge.stock_fields(object_name, None))
-                for row in result.get("fields", []):
+                type_rows = result.get("fields", [])
+                for row in type_rows if isinstance(type_rows, list) else []:
+                    if not isinstance(row, dict) or not row.get("name") or row.get("offset") is None:
+                        skipped.append({"source": "stock_fields", "object": object_name,
+                                        "reason": "malformed typed field record", "record": row})
+                        continue
                     if row.get("name") == field_name:
                         key = (object_name, row["offset"])
                         if key not in existing_fields:
@@ -279,7 +334,7 @@ def facts_for(text, function, knowledge):
         literal = hex(address)
         per_chip = register_data.get(literal, {})
         helpers = sorted({r.get("helper") for r in rows if r.get("helper")})
-        names = {chip: data.get("name") for chip, data in per_chip.items() if data.get("name")}
+        names = {chip: data.get("name") for chip, data in per_chip.items() if isinstance(data, dict) and data.get("name")}
         resolved_names = set(names.values())
         name = next(iter(resolved_names)) if len(resolved_names) == 1 else ("chip-dependent" if resolved_names else None)
         annotations.append({"kind": "register", "address": literal, "names_by_chip": names,
@@ -288,16 +343,16 @@ def facts_for(text, function, knowledge):
                       "helpers": helpers, "resolved": bool(names),
                       "chip_disagreement": len(resolved_names) > 1,
                       "provenance": "stock_register_refs/nv_register"})
-    controls = sorted({int(m.group(), 16) for m in HEX.finditer(text)
-                       if int(m.group(), 16) & 0xffff0000 in (0x20800000, 0x00800000)})
+    controls = sorted({int(m.group(), 16) for m in re.finditer(r"(?<![\w])0x(?:0080|2080)[0-9a-fA-F]{4}(?![\w])", text)})
     for control in controls:
         try:
             result = _data(knowledge.control(hex(control)))
             annotations.append({"kind": "rm_control", "id": hex(control), "knowledge": result,
                                 "provenance": "stock_control"})
             controls_found = result.get("controls", [])
-            facts.append({"kind": "rm_control", "id": hex(control), "handlers": [x.get("handler") for x in controls_found], "resolved": _resolved(result, "controls"),
-                          "provenance": "stock_control"})
+            if controls_found:
+                facts.append({"kind": "rm_control", "id": hex(control), "handlers": [x.get("handler") for x in controls_found if isinstance(x, dict) and x.get("handler")], "resolved": True,
+                              "match_rule": "exact stock control-id form and stock index membership", "provenance": "stock_control"})
         except Exception as exc:
             facts.append({"kind": "rm_control", "id": hex(control), "resolved": False,
                           "error": str(exc), "provenance": "stock_control"})
@@ -311,10 +366,11 @@ def facts_for(text, function, knowledge):
                                 "owner_class": row.get("owner_class"), "provenance": "stock_control"})
     except Exception as exc:
         annotations.append({"kind": "rm_control_handler", "error": str(exc), "provenance": "stock_control"})
+    if skipped:
+        annotations.append({"kind": "skipped_records", "records": skipped})
     return facts, annotations
 
 def opacity(text, facts):
-    all_derefs = list(CHILD_DEREF.finditer(text))
     resolved_offsets = {f["offset"] for f in facts if f["kind"] == "objgpu_child" and f.get("resolved")}
     resolved_field_sites = {(site["line"], site["base"], f["offset"])
                             for f in facts if f.get("kind") == "object_field" and f.get("resolved")
@@ -344,7 +400,7 @@ def annotate(text, function, knowledge):
     for row in facts:
         if row["kind"] == "objgpu_child" and row.get("resolved"):
             classes = row.get("classes_by_chip", {})
-            names = sorted(set(classes.values()))
+            names = sorted({name for name in classes.values() if name})
             chip_list = ", ".join(f"{chip}:{name}" for chip, name in sorted(classes.items()))
             label = names[0] if len(names) == 1 else "chip-dependent child"
             comments.append(f"/* GPU+{row['offset']}: {label} ({chip_list}) [D stock_gpu_children; I param_1 receiver] */")
@@ -353,13 +409,16 @@ def annotate(text, function, knowledge):
             if names:
                 comments.append(f"/* NVIDIA slot {row['slot']}: {', '.join(names)} [stock_callsites/stock_hal] */")
         if row["kind"] == "object_field" and row.get("resolved"):
-            names = sorted({f"{field['name']} [{field['evidence_tag']}]" for field in row["fields"]})
+            names = sorted({f"{field['name']} [{field.get('evidence_tag', '?')}]" for field in row.get("fields", [])
+                            if isinstance(field, dict) and field.get("name")})
             if names:
                 comments.append(f"/* {row['object']}+{row['offset']}: {', '.join(names)} [stock_fields] */")
         if row["kind"] in ("objvbios_field", "register", "rm_control") and row.get("resolved"):
             key = {"objvbios_field": "offset", "register": "address", "rm_control": "id"}[row["kind"]]
             source = row["provenance"]
-            detail = row.get("name") or row.get("handler") or ", ".join(row.get("handlers", [])) or "resolved"
+            per_chip = row.get("names_by_chip", {}) if row["kind"] == "register" else {}
+            detail = (", ".join(f"{chip}:{name}" for chip, name in sorted(per_chip.items())) if per_chip else
+                      row.get("name") or row.get("handler") or ", ".join(row.get("handlers", [])) or "resolved")
             comments.append(f"/* NVIDIA {row['kind']} {row[key]}: {detail} [{source}] */")
     before_facts = [{**fact, "resolved": False} for fact in facts]
     decompile = text
@@ -377,7 +436,9 @@ def annotate(text, function, knowledge):
             if 0 <= site["line"] < len(rendered):
                 rendered[site["line"]] = pattern.sub(f"{base}->{name} /* {name} [{tag}] */", rendered[site["line"]])
                 decompile = "\n".join(rendered)
-    return {"function": function, "decompile": decompile + ("\n" + "\n".join(comments) if comments else ""), "facts": facts, "knowledge": knowledge_rows, "opacity_before": opacity(text, before_facts), "opacity": opacity(text, facts)}
+    skipped = [record for row in knowledge_rows if row.get("kind") == "skipped_records"
+               for record in row.get("records", [])]
+    return {"function": function, "decompile": decompile + ("\n" + "\n".join(comments) if comments else ""), "comments": comments, "skipped": skipped, "facts": facts, "knowledge": knowledge_rows, "opacity_before": opacity(text, before_facts), "opacity": opacity(text, facts)}
 
 def wait_job(jobs, job_id, timeout=600):
     end = time.monotonic() + timeout

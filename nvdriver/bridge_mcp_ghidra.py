@@ -492,6 +492,11 @@ def _nv_get_text(target: dict) -> dict:
     return nv_analysis.wait_job(decompile_jobs, started["job_id"])
 
 
+def _nv_resolve_entry(address: str) -> dict:
+    result = safe_get_json("get_function_by_address", {"address": address})
+    return result if isinstance(result, dict) else {"error": "invalid function lookup response"}
+
+
 def _normal_address(address: str) -> str:
     value = str(address or "")
     return value if value.startswith("0x") else ("0x" + value if value and all(c in "0123456789abcdefABCDEF" for c in value) else value)
@@ -524,34 +529,53 @@ def nv_decompile(name: str = "", address: str = "") -> dict:
 
 @mcp.tool()
 def nv_opacity(functions: list[str] | str) -> dict:
-    """Rank one or more NVIDIA functions by unresolved decompiler opacity."""
+    """Rank up to 10 functions by opacity within a 60 second total budget."""
     names = [functions] if isinstance(functions, str) else list(functions)
     if not names:
         return {"error": "provide at least one function name or address"}
+    if len(names) > 10:
+        return {"error": "nv_opacity is limited to 10 functions per call"}
     rows = []
+    deadline = time.monotonic() + 60
     for target in names:
+        if time.monotonic() >= deadline:
+            rows.extend({"function": rest, "error": "nv_opacity total time budget exhausted"}
+                        for rest in names[len(rows):])
+            break
         query = {"name": target} if not target.lower().startswith("0x") else {"address": target}
-        result = _nv_result(query)
+        try:
+            knowledge = _nv_knowledge()
+            started = decompile_jobs.start(ghidra_server_url, query, 0, 0)
+            if not started.get("accepted"):
+                result = started
+            else:
+                result = nv_analysis.wait_job(decompile_jobs, started["job_id"], timeout=max(0, deadline-time.monotonic()))
+                if "error" not in result:
+                    result = nv_analysis.annotate(result.get("decompiled", ""), result.get("name") or target, knowledge)
+        except Exception as exc:
+            result = {"error": str(exc)}
         rows.append({"function": target, "opacity_before": result.get("opacity_before", {}),
                      "opacity_after": result.get("opacity", {}), "opacity": result.get("opacity", {}),
                      "facts": result.get("facts", []), "error": result.get("error")})
-    return {"functions": sorted(rows, key=lambda row: row["opacity"].get("total", 10**9), reverse=True),
+    return {"functions": sorted(rows, key=lambda row: ("error" not in row, row.get("opacity", {}).get("total", 0)), reverse=True),
             "metric": "heuristic pattern counts; review facts and provenance"}
 
 
 @mcp.tool()
-def nv_apply(functions: list[str] | str, dry_run: bool = True) -> dict:
+def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing: bool = False) -> dict:
     """Prepare or persist NVIDIA knowledge as plate comments; writes default off.
 
     Non-dry execution writes comments to the active project and appends a
     JSONL audit record at GHIDRA_MCP_NV_APPLY_LEDGER (default under user state).
+    Existing plate text is preserved around an idempotent generated section;
+    set replace_existing=True to explicitly replace the full plate comment.
     """
     names = [functions] if isinstance(functions, str) else list(functions)
     try:
         knowledge = _nv_knowledge()
     except Exception as exc:
         return {"error": str(exc), "dry_run": dry_run}
-    planned, comments = [], []
+    planned, comments, seen_addresses = [], [], set()
     for target in names:
         query = {"name": target} if not target.lower().startswith("0x") else {"address": target}
         raw = _nv_get_text(query)
@@ -561,12 +585,21 @@ def nv_apply(functions: list[str] | str, dry_run: bool = True) -> dict:
         function = raw.get("name") or target
         decompiled = raw.get("decompiled", "")
         annotated = nv_analysis.annotate(decompiled, function, knowledge)
-        comment = annotated["decompile"][len(decompiled):].strip()
+        comment = "\n".join(annotated.get("comments", []))
         address = _normal_address(raw.get("address") or (target if target.startswith("0x") else ""))
+        if address:
+            resolved = _nv_resolve_entry(address)
+            if resolved.get("error") or not resolved.get("address"):
+                planned.append({"function": function, "address": address,
+                                "error": resolved.get("error", "function entry lookup failed")})
+                continue
+            address = _normal_address(resolved["address"])
+            function = resolved.get("name") or function
         item = {"function": function, "address": address, "comment": comment,
                 "facts": annotated["facts"], "opacity": annotated["opacity"]}
         planned.append(item)
-        if address and comment:
+        if address and comment and address not in seen_addresses:
+            seen_addresses.add(address)
             comments.append({"address": address, "comment": item["comment"], "type": "plate"})
     if dry_run:
         return {"dry_run": True, "planned": planned, "writes": len(comments)}
@@ -577,6 +610,15 @@ def nv_apply(functions: list[str] | str, dry_run: bool = True) -> dict:
     if not comments:
         return {"dry_run": False, "write_result": {"result": "no resolved facts; no comments written"},
                 "ledger_written": False, "planned": planned}
+    for comment_item in comments:
+        planned_item = next(p for p in planned if p.get("address") == comment_item["address"] and p.get("comment"))
+        previous = safe_post_json_result("get_comments", {"address": comment_item["address"]})
+        if previous.get("error"):
+            return {"error": "could not read existing plate comment; no comments written", "planned": planned,
+                    "read_result": previous}
+        previous_text = (previous.get("comments") or {}).get("plate", "")
+        planned_item["previous_plate_comment"] = previous_text
+        comment_item["comment"] = nv_analysis.merge_plate_comment(previous_text, comment_item["comment"], replace_existing)
     result = safe_post_json_result("batch_set_comments", {"comments": comments}) if comments else {"result": "no resolved facts"}
     if "error" in result or result.get("isError"):
         return {"dry_run": False, "write_result": result, "ledger_written": False}
