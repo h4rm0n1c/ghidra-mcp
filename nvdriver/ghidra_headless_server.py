@@ -9031,7 +9031,9 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                     str(data.get("create_functions", "true")).lower() in ("1", "true", "yes")),
                 "run_script": lambda: self.api.run_script(
                     data.get("script", ""), data.get("args", ""),
-                    bool(data.get("read_only", True))),
+                    # Form posts carry "False"/"false"; bool("False") is True, which rolled back
+                    # every write run. Parse the string like the other boolean form fields.
+                    str(data.get("read_only", "true")).lower() in ("1", "true", "yes")),
                 "rename_function_by_address": lambda: self.api.rename_function_by_address(
                     data.get("function_address", ""),
                     data.get("new_name", "")),
