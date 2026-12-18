@@ -7,8 +7,16 @@ import time
 from pathlib import Path
 
 CHILD_DEREF = re.compile(r"\*\s*\(\s*(?:u?long|u?int|u?short|u?char|byte|undefined\d+|void\s*\*)\s*\*?\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
+FIELD_DEREF = re.compile(r"\*\s*\(\s*(?:u?long|u?int|u?short|u?char|byte|undefined\d+|void\s*\*)\s*\*?\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
 INDIRECT_CALL = re.compile(r"\(\*\*?\s*\(\s*code\s*\*\*\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)\s*\)\s*\(")
 HEX = re.compile(r"(?<![\w])0x[0-9a-fA-F]{3,}(?![\w])")
+
+# Caller-to-helper receiver propagation verified in stock disassembly and
+# decompilation. The caller passes the result of _nv030608rm as arg2;
+# that helper returns gpu+0x22d0, the stock KernelFifo child.
+FUNCTION_RECEIVERS = {
+    "_nv040294rm": {"param_2": "KernelFifo"},
+}
 
 class VbiosKnowledge:
     def __init__(self, root=""):
@@ -62,6 +70,9 @@ class VbiosKnowledge:
     def objvbios(self, offset):
         return self.server.t_objvbios(query=offset)
 
+    def stock_fields(self, object_name, offset):
+        return self.server.t_stock_fields(object=object_name, offset=offset)
+
     def control(self, value):
         return self.server.t_stock_control(query=value)
 
@@ -112,9 +123,11 @@ def facts_for(text, function, knowledge):
                           "reason": str(exc), "provenance": "stock_gpu_children"} for offset in offsets)
     # Follow direct local aliases of a child pointer. This is intentionally
     # shallow and records the first-parameter assumption in each field fact.
-    aliases, vbios_field_set = {}, set()
+    aliases, vbios_field_set, field_accesses = dict(FUNCTION_RECEIVERS.get(function, {})), set(), {}
+    unknown_accesses = {}
+    verified_receiver_bases = set(aliases)
     assignment = re.compile(r"\b(\w+)\s*=\s*\*\s*\(\s*(?:u?long|u?int|void\s*\*)\s*\*?\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
-    for line in text.splitlines():
+    for line_index, line in enumerate(text.splitlines()):
         match = assignment.search(line)
         if match:
             dest, base, displacement = match.groups()
@@ -123,8 +136,36 @@ def facts_for(text, function, knowledge):
                 aliases[dest] = next(iter(names)) if len(names) == 1 else None
             else:
                 aliases.pop(dest, None)
-        vbios_field_set.update(int(m.group(2), 0) for m in CHILD_DEREF.finditer(line)
-                               if aliases.get(m.group(1)) == "OBJVBIOS")
+        for access in FIELD_DEREF.finditer(line):
+            base, displacement = access.groups()
+            object_name = "OBJGPU" if base == "param_1" else aliases.get(base)
+            if object_name:
+                key = (object_name, int(displacement, 0))
+                field_accesses.setdefault(key, set()).add((line_index, base))
+                if object_name == "OBJVBIOS":
+                    vbios_field_set.add(key[1])
+            elif base != "param_1":
+                unknown_accesses.setdefault(base, {}).setdefault(int(displacement, 0), set()).add((line_index, base))
+    # Infer an otherwise untyped argument only when multiple recorded offsets
+    # intersect on exactly one NVOC class. The receiver conclusion remains [I].
+    inferred_receivers = set()
+    for base, by_offset in unknown_accesses.items():
+        candidates = None
+        for offset in sorted(by_offset):
+            try:
+                result = _data(knowledge.stock_fields(None, hex(offset)))
+                classes = {row.get("object") for row in result.get("fields", [])
+                           if row.get("object") and row.get("source") != "objvbios_map"}
+            except Exception:
+                classes = set()
+            if not classes:
+                continue
+            candidates = classes if candidates is None else candidates & classes
+        if candidates and len(candidates) == 1:
+            object_name = next(iter(candidates))
+            inferred_receivers.add(base)
+            for offset, sites in by_offset.items():
+                field_accesses.setdefault((object_name, offset), set()).update(sites)
     vbios_fields = sorted(vbios_field_set)
     for offset in vbios_fields:
         try:
@@ -139,6 +180,55 @@ def facts_for(text, function, knowledge):
         except Exception as exc:
             facts.append({"kind": "objvbios_field", "offset": hex(offset), "resolved": False,
                           "error": str(exc), "provenance": "vbios_objvbios"})
+    # Resolve object-relative fields only when the decompile's receiver is an
+    # OBJGPU parameter (the existing tagged heuristic) or a direct GPU-child
+    # alias whose class came from stock_gpu_children.
+    for (object_name, offset), sites in sorted(field_accesses.items()):
+        bases = {base for _, base in sites}
+        try:
+            result = _data(knowledge.stock_fields(object_name, hex(offset)))
+            rows = result.get("fields", [])
+            fact = {"kind": "object_field", "object": object_name, "offset": hex(offset),
+                    "fields": rows, "resolved": bool(rows),
+                    "receiver_bases": sorted(bases),
+                    "receiver_basis": ("param_1 treated as OBJGPU [I]" if "param_1" in bases
+                                       else "stock caller _nv013941rm passes _nv030608rm(gpu), which returns gpu+0x22d0 [D]" if bases & verified_receiver_bases
+                                       else "unique class intersection across registry offsets [I]" if bases & inferred_receivers
+                                       else "direct alias from stock_gpu_children [D]"),
+                    "access_sites": [{"line": line_index, "base": base} for line_index, base in sorted(sites)],
+                    "provenance": "stock_fields"}
+            facts.append(fact)
+            annotations.append({"kind": "object_field", "object": object_name, "offset": hex(offset),
+                                "fields": rows, "receiver_bases": sorted(bases),
+                                "provenance": "stock_fields"})
+        except Exception as exc:
+            facts.append({"kind": "object_field", "object": object_name, "offset": hex(offset),
+                          "resolved": False, "error": str(exc), "provenance": "stock_fields"})
+    # Typed pointer fields in existing Ghidra types are also receiver-resolved.
+    typed_classes = {}
+    for line in text.splitlines():
+        for match in re.finditer(r"\b(OBJGPU|OBJVBIOS|OBJDCB|KernelFifo|KernelGmmu|OBJINFOROM)\s*\*\s*(\w+)\b", line):
+            typed_classes[match.group(2)] = match.group(1)
+    existing_fields = {(fact.get("object"), fact.get("offset")) for fact in facts if fact.get("kind") == "object_field"}
+    for line in text.splitlines():
+        for match in re.finditer(r"\b(\w+)\s*->\s*(\w+)\b", line):
+            base, field_name = match.groups()
+            object_name = typed_classes.get(base)
+            if not object_name:
+                continue
+            try:
+                result = _data(knowledge.stock_fields(object_name, None))
+                for row in result.get("fields", []):
+                    if row.get("name") == field_name:
+                        key = (object_name, row["offset"])
+                        if key not in existing_fields:
+                            facts.append({"kind": "object_field", "object": object_name, "offset": row["offset"],
+                                          "fields": [row], "resolved": True,
+                                          "receiver_basis": "typed Ghidra receiver [D]", "access_sites": [],
+                                          "provenance": "stock_fields"})
+                            existing_fields.add(key)
+            except Exception:
+                continue
     slots = sorted({int(m.group(2), 0) for m in INDIRECT_CALL.finditer(text)})
     if slots:
         try:
@@ -226,7 +316,16 @@ def facts_for(text, function, knowledge):
 def opacity(text, facts):
     all_derefs = list(CHILD_DEREF.finditer(text))
     resolved_offsets = {f["offset"] for f in facts if f["kind"] == "objgpu_child" and f.get("resolved")}
-    unresolved_derefs = sum(1 for m in all_derefs if hex(int(m.group(2), 0)) not in resolved_offsets)
+    resolved_field_sites = {(site["line"], site["base"], f["offset"])
+                            for f in facts if f.get("kind") == "object_field" and f.get("resolved")
+                      for site in f.get("access_sites", [])}
+    unresolved_derefs = sum(1 for line_index, line in enumerate(text.splitlines()) for m in CHILD_DEREF.finditer(line)
+                            if not (m.group(1) == "param_1" and hex(int(m.group(2), 0)) in resolved_offsets)
+                            and (line_index, m.group(1), hex(int(m.group(2), 0))) not in resolved_field_sites)
+    field_candidates = {(f.get("object"), f.get("offset")) for f in facts if f.get("kind") == "object_field"}
+    resolved_fields = {(f.get("object"), f.get("offset")) for f in facts
+                       if f.get("kind") == "object_field" and f.get("resolved")}
+    unresolved_fields = len(field_candidates - resolved_fields)
     call_candidates = len({int(m.group(2), 0) for m in INDIRECT_CALL.finditer(text)})
     resolved_calls = len({f["slot"] for f in facts if f["kind"] == "indirect_call" and f.get("resolved")})
     unresolved_calls = max(0, call_candidates - resolved_calls)
@@ -234,7 +333,10 @@ def opacity(text, facts):
     resolved_registers = len({f["address"] for f in facts if f["kind"] == "register" and f.get("resolved")})
     unnamed_registers = max(0, register_candidates - resolved_registers)
     untyped_receivers = len(set(re.findall(r"\bparam_\d+\b", text)))
-    return {"unresolved_raw_offset_dereferences": unresolved_derefs, "unresolved_indirect_calls": unresolved_calls, "unnamed_register_constants": unnamed_registers, "untyped_receivers": untyped_receivers, "total": unresolved_derefs + unresolved_calls + unnamed_registers + untyped_receivers}
+    return {"unresolved_raw_offset_dereferences": unresolved_derefs, "unresolved_object_fields": unresolved_fields,
+            "resolved_object_fields": len(resolved_fields), "unresolved_indirect_calls": unresolved_calls,
+            "unnamed_register_constants": unnamed_registers, "untyped_receivers": untyped_receivers,
+            "total": unresolved_derefs + unresolved_calls + unnamed_registers + untyped_receivers}
 
 def annotate(text, function, knowledge):
     facts, knowledge_rows = facts_for(text, function, knowledge)
@@ -250,13 +352,32 @@ def annotate(text, function, knowledge):
             names = sorted({f"{x.get('chip', 'chip')}:{x.get('function')}" for x in row["bindings"] if x.get("function")})
             if names:
                 comments.append(f"/* NVIDIA slot {row['slot']}: {', '.join(names)} [stock_callsites/stock_hal] */")
+        if row["kind"] == "object_field" and row.get("resolved"):
+            names = sorted({f"{field['name']} [{field['evidence_tag']}]" for field in row["fields"]})
+            if names:
+                comments.append(f"/* {row['object']}+{row['offset']}: {', '.join(names)} [stock_fields] */")
         if row["kind"] in ("objvbios_field", "register", "rm_control") and row.get("resolved"):
             key = {"objvbios_field": "offset", "register": "address", "rm_control": "id"}[row["kind"]]
             source = row["provenance"]
             detail = row.get("name") or row.get("handler") or ", ".join(row.get("handlers", [])) or "resolved"
             comments.append(f"/* NVIDIA {row['kind']} {row[key]}: {detail} [{source}] */")
     before_facts = [{**fact, "resolved": False} for fact in facts]
-    return {"function": function, "decompile": text + ("\n" + "\n".join(comments) if comments else ""), "facts": facts, "knowledge": knowledge_rows, "opacity_before": opacity(text, before_facts), "opacity": opacity(text, facts)}
+    decompile = text
+    for row in facts:
+        if row.get("kind") != "object_field" or not row.get("resolved"):
+            continue
+        names = {(field.get("name"), field.get("evidence_tag")) for field in row.get("fields", [])}
+        if len(names) != 1:
+            continue
+        name, tag = next(iter(names))
+        for site in row.get("access_sites", []):
+            base = site["base"]
+            pattern = re.compile(r"\*\s*\(\s*(?:u?long|u?int|u?short|u?char|byte|undefined\d+|void\s*\*)\s*\*?\s*\)\s*\(\s*" + re.escape(base) + r"\s*\+\s*(?:" + re.escape(row["offset"]) + r"|" + str(int(row["offset"], 0)) + r")\s*\)")
+            rendered = decompile.splitlines()
+            if 0 <= site["line"] < len(rendered):
+                rendered[site["line"]] = pattern.sub(f"{base}->{name} /* {name} [{tag}] */", rendered[site["line"]])
+                decompile = "\n".join(rendered)
+    return {"function": function, "decompile": decompile + ("\n" + "\n".join(comments) if comments else ""), "facts": facts, "knowledge": knowledge_rows, "opacity_before": opacity(text, before_facts), "opacity": opacity(text, facts)}
 
 def wait_job(jobs, job_id, timeout=600):
     end = time.monotonic() + timeout
