@@ -17,11 +17,13 @@ class FakeBackend:
     """requests.get stand-in: each call blocks until released, records concurrency."""
 
     def __init__(self):
-        self.calls, self.running, self.max_running = [], 0, 0
+        self.calls, self.running, self.max_running, self.program = [], 0, 0, "aa" * 32
         self.gate = threading.Semaphore(0)
         self.lock = threading.Lock()
 
     def get(self, url, params=None, timeout=None):
+        if url.endswith("list_programs"):       # which file is open now
+            return mock.Mock(headers={"X-Ghidra-Program": self.program})
         with self.lock:
             self.calls.append(dict(params))
             self.running += 1
@@ -29,7 +31,7 @@ class FakeBackend:
         self.gate.acquire()
         with self.lock:
             self.running -= 1
-        resp = mock.Mock()
+        resp = mock.Mock(headers={"X-Ghidra-Program": self.program})
         resp.raise_for_status = lambda: None
         resp.json = lambda: {"decompiled": "fn %s" % (params.get("name") or params.get("address"))}
         return resp
@@ -71,7 +73,7 @@ class DecompileJobsTests(unittest.TestCase):
         self.fake.gate.release()
         self.assertTrue(wait_for(lambda: self.jobs.status(b["job_id"])["status"] == "completed"))
         self.assertEqual(self.fake.max_running, 1)
-        self.assertEqual(self.jobs.status(b["job_id"])["result"], {"decompiled": "fn _nv2"})
+        self.assertEqual(self.jobs.status(b["job_id"])["result"], {"decompiled": "fn _nv2", "program": "aa" * 8})
 
     def test_identical_request_shares_the_job_and_its_result_until_a_write(self):
         a = self.jobs.start("http://b/", {"name": "_nv1"}, 0, 0)

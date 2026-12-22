@@ -6,7 +6,9 @@ The headless backend decompiles one function at a time. Several MCP clients (par
   (same target, offset and limit) that is queued, running or completed returns that job instead of starting a
   second one;
 - completed results are reused until the program may have changed: any write call (`invalidate()`, called by
-  the bridge on every POST) stops them being reused;
+  the bridge on every POST) stops them being reused, and so does a program switch made by any other client:
+  every result carries `program`, the start of the SHA-256 of the file it was decompiled from, and a finished
+  result is shared only while the backend still has that file open;
 - other backend calls do not fail while a decompile runs: `busy()` waits for the backend to become free, up to
   `wait_seconds`, and only then reports it busy.
 """
@@ -23,7 +25,13 @@ import requests
 MAX_JOBS = 64          # job records kept for status queries and reuse
 MAX_QUEUE = 32         # queued (not yet running) decompiles
 START_WAIT = 5.0       # how long a new request waits for its own result before it returns only a job ID
+IDENTITY_WAIT = 5.0    # how long to wait for the backend to name its program before a finished result is shared
 WAIT_SECONDS = 60.0    # how long another call waits for running and queued decompiles
+
+
+def program_of(response):
+    """Which file the backend had open when it gave this reply ("" when it does not say)."""
+    return str(response.headers.get("X-Ghidra-Program") or "")[:16]
 
 
 class DecompileJobs:
@@ -44,6 +52,7 @@ class DecompileJobs:
 
     def start(self, backend, target, offset, limit):
         key = self._key(target, offset, limit)
+        self._drop_if_switched(backend, key)
         with self._cv:
             same = self._by_key.get(key)
             if same in self._jobs:
@@ -63,6 +72,22 @@ class DecompileJobs:
                 self._worker = Thread(target=self._drain, daemon=True, name="ghidra-decompile")
                 self._worker.start()
             return {"accepted": True, **self._finished_or_running(job_id)}
+
+    def _drop_if_switched(self, backend, key):
+        """Do not share a finished result when another program is open now, or when that is not known."""
+        with self._cv:
+            job_id = self._by_key.get(key)
+            if job_id not in self._jobs or not self._jobs[job_id][4].done():
+                return
+            program = self._jobs[job_id][4].result()[1].get("program")
+        try:
+            same = program == program_of(requests.get(urljoin(backend, "list_programs"), timeout=IDENTITY_WAIT))
+        except requests.RequestException:
+            same = False
+        if not same:
+            with self._cv:
+                if self._by_key.get(key) == job_id:
+                    self._by_key.pop(key)
 
     def _finished_or_running(self, job_id):
         """The snapshot, after up to start_wait seconds for the result. Called with the lock held."""
@@ -98,6 +123,7 @@ class DecompileJobs:
                                         params={**target, "offset": offset, "limit": limit}, timeout=(5, None))
                 response.raise_for_status()
                 payload = response.json()
+                payload["program"] = program_of(response)
             except (requests.RequestException, ValueError) as exc:
                 payload = {"error": str(exc)}
             with self._cv:

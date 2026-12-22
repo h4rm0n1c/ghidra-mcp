@@ -19,7 +19,7 @@ from urllib.parse import urljoin
 from mcp.server.fastmcp import FastMCP
 from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME, NV_INDEX, VBIOS_LAB_DIR
 from capability_catalog import catalog
-from decompile_jobs import START_WAIT, DecompileJobs
+from decompile_jobs import START_WAIT, DecompileJobs, program_of
 import nv_analysis
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8082/"
@@ -70,17 +70,16 @@ def safe_post(endpoint: str, data: dict | str, timeout: int = 30) -> str:
             return f"Error {response.status_code}: {response.text.strip()}"
     except Exception as e:
         return f"Request failed: {str(e)}"
-    finally:
-        _forget_program()
 
-def safe_post_json(endpoint: str, data: dict) -> str:
-    """POST with JSON body instead of form-encoded."""
+def safe_post_json(endpoint: str, data: dict, program: str = "") -> str:
+    """POST with JSON body instead of form-encoded. With `program` the backend refuses unless that file is open."""
     if busy := decompile_jobs.busy():
         return json.dumps(busy)
     decompile_jobs.invalidate()  # a POST may change the program
     try:
         url = urljoin(ghidra_server_url, endpoint)
-        response = requests.post(url, json=data, timeout=30)
+        response = requests.post(url, json=data, timeout=30,
+                                 headers={"X-Ghidra-Expect-Program": program} if program else None)
         response.encoding = 'utf-8'
         if response.ok:
             return response.text.strip()
@@ -88,13 +87,11 @@ def safe_post_json(endpoint: str, data: dict) -> str:
             return f"Error {response.status_code}: {response.text.strip()}"
     except Exception as e:
         return f"Request failed: {str(e)}"
-    finally:
-        _forget_program()
 
 
-def safe_post_json_result(endpoint: str, data: dict) -> dict:
+def safe_post_json_result(endpoint: str, data: dict, program: str = "") -> dict:
     """POST JSON and preserve the server's structured response when possible."""
-    raw = safe_post_json(endpoint, data)
+    raw = safe_post_json(endpoint, data, program)
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
@@ -103,8 +100,13 @@ def safe_post_json_result(endpoint: str, data: dict) -> dict:
 
 def safe_get_json(endpoint: str, params: dict = None) -> dict | list:
     """GET and return parsed JSON.  Returns {"error": ...} on failure."""
+    return get_json_and_program(endpoint, params)[0]
+
+
+def get_json_and_program(endpoint: str, params: dict = None) -> tuple[dict | list, str]:
+    """The parsed reply and which file the backend had open when it gave it."""
     if busy := decompile_jobs.busy():
-        return busy
+        return busy, ""
     if params is None:
         params = {}
     url = urljoin(ghidra_server_url, endpoint)
@@ -112,10 +114,10 @@ def safe_get_json(endpoint: str, params: dict = None) -> dict | list:
         response = requests.get(url, params=params, timeout=30)
         response.encoding = "utf-8"
         if response.ok:
-            return response.json()
-        return {"error": f"HTTP {response.status_code}: {response.text.strip()[:200]}"}
+            return response.json(), program_of(response)
+        return {"error": f"HTTP {response.status_code}: {response.text.strip()[:200]}"}, ""
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": str(e)}, ""
 
 
 # ---------------------------------------------------------------------------
@@ -483,40 +485,21 @@ def get_decompile_job(job_id: str | None = None) -> dict:
 
 
 _NV_KNOWLEDGE = None
-_PROGRAM_SHA256 = None
 
 
-def _forget_program():
-    """After a POST another program may be active."""
-    global _PROGRAM_SHA256
-    _PROGRAM_SHA256 = None
-
-
-def _program_sha256() -> str:
-    """SHA-256 of the file the active program was imported from."""
-    global _PROGRAM_SHA256
-    if _PROGRAM_SHA256 is None:
-        reply = safe_get_json("list_programs")
-        active = [p for p in reply.get("programs", []) if p.get("active")]
-        if not active:
-            raise RuntimeError("NVIDIA names are not used: the open program could not be identified "
-                               f"({reply.get('error', 'no active program')})")
-        _PROGRAM_SHA256 = active[0].get("sha256", "")
-    return _PROGRAM_SHA256
-
-
-def _nv_knowledge():
-    """The NVIDIA names, only when the open program is the driver file that they were taken from."""
+def _nv_knowledge(program: str):
+    """The NVIDIA names, only for a reply about the driver file that they were taken from. `program` is the
+    backend's stamp on that same reply, so a switch by any client cannot come between the two."""
     global _NV_KNOWLEDGE
     if _NV_KNOWLEDGE is None:
         _NV_KNOWLEDGE = nv_analysis.Knowledge(VBIOS_LAB_DIR, NV_INDEX)
-    _NV_KNOWLEDGE.check_program(_program_sha256())
+    _NV_KNOWLEDGE.check_program(program)
     return _NV_KNOWLEDGE
 
 
-def _nv_knowledge_or_none():
+def _nv_knowledge_or_none(program: str):
     try:
-        return _nv_knowledge()
+        return _nv_knowledge(program)
     except Exception:
         return None
 
@@ -561,7 +544,7 @@ def nv_decompile(name: str = "", address: str = "", lines: str = "", detail: str
     if raw:
         return text
     try:
-        knowledge = _nv_knowledge()
+        knowledge = _nv_knowledge(result.get("program", ""))
     except Exception as exc:
         return f"{text.rstrip()}\n/*@ {exc}. This is the plain decompile. */"
     try:
@@ -583,13 +566,13 @@ def nv_opacity(functions: list[str] | str) -> dict:
     deadline = time.monotonic() + 60
     for target in names:
         try:
-            knowledge = _nv_knowledge()
             started = decompile_jobs.start(ghidra_server_url, _nv_target(target), 0, 0)
             result = started if not started.get("accepted") else nv_analysis.wait_job(
                 decompile_jobs, started["job_id"], timeout=max(0, deadline - time.monotonic()))
             if "error" in result:
                 rows.append({"function": target, "error": result["error"]})
                 continue
+            knowledge = _nv_knowledge(result.get("program", ""))
             count, _state = nv_analysis.Function(result.get("decompiled", ""), result.get("name") or target,
                                                  knowledge).counts()
             rows.append({"function": target, "offsets": dict(count["offsets"]), "indirect_calls": dict(count["calls"]),
@@ -605,16 +588,17 @@ def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing:
     (default) shows the plan. Existing plate text is kept unless replace_existing=True; each write is logged.
     """
     names = [functions] if isinstance(functions, str) else list(functions)
-    try:
-        knowledge = _nv_knowledge()
-    except Exception as exc:
-        return {"error": str(exc), "dry_run": dry_run}
-    planned, comments, seen_addresses = [], [], set()
+    planned, comments, seen_addresses, program = [], [], set(), ""
     for target in names:
         raw = _nv_get_text(_nv_target(target))
         if "error" in raw:
             planned.append({"function": target, "error": raw["error"]})
             continue
+        try:
+            knowledge = _nv_knowledge(raw.get("program", ""))
+        except Exception as exc:
+            return {"error": str(exc), "dry_run": dry_run}
+        program = raw.get("program", "")
         function = raw.get("name") or target
         decompiled = raw.get("decompiled", "")
         comment = "\n".join(nv_analysis.plate(decompiled, function, knowledge))
@@ -643,14 +627,14 @@ def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing:
                 "ledger_written": False, "planned": planned}
     for comment_item in comments:
         planned_item = next(p for p in planned if p.get("address") == comment_item["address"] and p.get("comment"))
-        previous = safe_post_json_result("get_comments", {"address": comment_item["address"]})
+        previous = safe_post_json_result("get_comments", {"address": comment_item["address"]}, program)
         if previous.get("error"):
             return {"error": "could not read existing plate comment; no comments written", "planned": planned,
                     "read_result": previous}
         previous_text = (previous.get("comments") or {}).get("plate", "")
         planned_item["previous_plate_comment"] = previous_text
         comment_item["comment"] = nv_analysis.merge_plate_comment(previous_text, comment_item["comment"], replace_existing)
-    result = safe_post_json_result("batch_set_comments", {"comments": comments}) if comments else {"result": "no resolved facts"}
+    result = safe_post_json_result("batch_set_comments", {"comments": comments}, program) if comments else {"result": "no resolved facts"}
     if "error" in result or result.get("isError"):
         return {"dry_run": False, "write_result": result, "ledger_written": False}
     ledger = os.environ.get("GHIDRA_MCP_NV_APPLY_LEDGER", os.path.join(os.path.expanduser("~/.local/state"), "ghidra-mcp-nvdriver", "nv-apply.jsonl"))
@@ -666,12 +650,12 @@ def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing:
 
 def _asm(endpoint: str, params: dict, include_bytes: bool) -> dict:
     """A disassembly reply with one text line per instruction; the full records with include_bytes."""
-    result = safe_get_json(endpoint, {k: v for k, v in params.items() if v is not None})
+    result, program = get_json_and_program(endpoint, {k: v for k, v in params.items() if v is not None})
     if include_bytes or not isinstance(result, dict) or not isinstance(result.get("instructions"), list):
         return result
     rows = result.pop("instructions")
     result.pop("body", None)
-    result["instructions"] = nv_analysis.render_instructions(rows, _nv_knowledge_or_none())
+    result["instructions"] = nv_analysis.render_instructions(rows, _nv_knowledge_or_none(program))
     return result
 
 

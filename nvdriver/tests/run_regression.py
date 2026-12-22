@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -238,6 +239,7 @@ def run(args):
                                    "--port", str(args.mcp_port)],
                                   cwd=VARIANT, env=env, stdout=log, stderr=subprocess.STDOUT)
         check_mcp(args)
+        check_foreign_switch(args, srv)
 
         # A fresh open, read-only use and shutdown must not write a new
         # database version (the shared project is read-only). Open the
@@ -341,6 +343,43 @@ def check_mcp(args):
     nv_text = "".join(getattr(c, "text", "") for c in (nv_result.content if nv_result else []))
     check("without vbios-lab, nv_decompile gives the plain decompile and the reason",
           "disabled" in nv_text and "call_method" in nv_text, nv_text[:300])
+
+
+def check_foreign_switch(args, srv):
+    """Another client switches the backend's program directly; the bridge is not told."""
+    import asyncio
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    def sha(name):
+        with open(os.path.join(FIXTURES, name), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+
+    async def go():
+        seen = []
+        async with streamablehttp_client(f"http://127.0.0.1:{args.mcp_port}/mcp") as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                for name in ("fixture_x86_64_retpoline.o", "fixture_x86_64.o", "fixture_x86_64_retpoline.o"):
+                    srv.post("switch_program", {"program": "/" + name})
+                    reply = await session.call_tool("decompile_function", {"name": "call_method"})
+                    seen.append((json.loads(reply.content[0].text)["result"].get("program"), sha(name)))
+        return seen
+
+    seen = asyncio.run(go())
+    check("after a switch by another client, a decompile comes from the program that is open now",
+          all(got == want for got, want in seen) and seen[0][1] != seen[1][1], str(seen))
+    address = function_address(srv, "call_method")
+    req = urllib.request.Request(f"{srv.base}/batch_set_comments", method="POST",
+                                 data=json.dumps({"comments": [{"address": address, "comment": "WRONG", "type": "plate"}]}).encode(),
+                                 headers={"Content-Type": "application/json", "X-Ghidra-Expect-Program": seen[1][1]})
+    try:
+        status = urllib.request.urlopen(req, timeout=60).status
+    except urllib.error.HTTPError as error:
+        status = error.code
+    after = srv.post("get_comments", {"address": address})
+    check("a write meant for another program is refused and changes nothing",
+          status == 409 and "WRONG" not in json.dumps(after), f"{status} {json.dumps(after)[:200]}")
 
 
 if __name__ == "__main__":

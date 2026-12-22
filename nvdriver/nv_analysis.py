@@ -113,12 +113,12 @@ class Knowledge:
             self.controls[ident].append((handler, name))
         self.handlers = {handler: (ident, name) for ident, rows in self.controls.items() for handler, name in rows}
 
-    def check_program(self, sha256):
+    def check_program(self, program):
         """Offsets and slots are only true for the driver file that the index was built from."""
-        built = self.meta.get("object_sha256")
-        if not sha256 or sha256 != built:
-            raise RuntimeError(f"NVIDIA names are not used: the index is for driver file sha256 {str(built)[:12]}, "
-                               f"the open program is {sha256[:12] or 'without a recorded sha256'}")
+        built = str(self.meta.get("object_sha256") or "")
+        if len(program) < 16 or not built.startswith(program):
+            raise RuntimeError(f"NVIDIA names are not used: the index is for driver file sha256 {built[:16]}, "
+                               f"this reply is from {program or 'a program without a recorded sha256'}")
 
     def rows(self, sql, *args):
         return self.db.execute(sql, args).fetchall()

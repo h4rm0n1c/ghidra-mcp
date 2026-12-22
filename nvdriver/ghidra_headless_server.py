@@ -157,9 +157,6 @@ class GhidraAPI:
                 collect(child, f"{prefix}/{child.getName()}")
 
         collect(root)
-        for item in progs:
-            if item["active"] and self._program is not None:      # the file it was imported from
-                item["sha256"] = str(self._program.getExecutableSHA256() or "")
         return json.dumps({"programs": progs, "total": len(progs)})
 
     # ── Projects ───────────────────────────────────────────────────
@@ -8613,11 +8610,18 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Ghidra-Program", self._program_sha256())
         self.end_headers()
         if isinstance(data, str):
             self.wfile.write(data.encode("utf-8"))
         else:
             self.wfile.write(data)
+
+    def _program_sha256(self):
+        """SHA-256 of the file the active program was imported from. Requests are handled one at a time, so the
+        stamp on a reply is that of the program which answered, whichever client switched programs before."""
+        program = self.api._program if self.api else None
+        return str(program.getExecutableSHA256() or "") if program is not None else ""
 
     def _send_error(self, msg, status=500):
         self._send_json(json.dumps({"error": msg}), status)
@@ -9124,6 +9128,9 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path.strip("/")
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length).decode("utf-8") if content_length else "{}"
+        expected = self.headers.get("X-Ghidra-Expect-Program")
+        if expected and not self._program_sha256().startswith(expected):
+            return self._send_error("another program is active; nothing was changed", 409)
         try:
             data = json.loads(body) if body else {}
         except json.JSONDecodeError:
