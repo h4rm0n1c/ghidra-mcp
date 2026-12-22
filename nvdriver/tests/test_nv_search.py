@@ -82,7 +82,8 @@ class SearchTests(unittest.TestCase):
                                   [(n, n != "virtual") for n in ("take", "direct", "getter", "user", "store", "virtual", "unknown")])
         cls.facts = builder.scan(text, relocs, kinds, functions, at, BASE, 1)
         cls.path = os.path.join(cls.dir.name, "i.sqlite")
-        cls.meta = builder.write(cls.path, cls.facts, cls.receivers, BASE, {"object": "o 1.2", "object_sha256": "aa" * 32})
+        cls.meta = builder.write(cls.path, cls.facts, cls.receivers, BASE, {"object": "o 1.2", "object_sha256": "aa" * 32},
+                                 [("take", "methods", 0x28, 0x20800123), ("store", "vtable", 8, None)])
         cls.index = nv_search.Index(cls.path)
 
     def find(self, value="", **kw):
@@ -149,6 +150,21 @@ class SearchTests(unittest.TestCase):
         self.assertIn("  direct 0x4000\n  virtual 0x5000 ?\n  1 more calls use slot 0x228", text)
         self.assertNotIn("0x7000", text)
         self.assertNotIn("HAL slot", self.find("write"))
+
+    def test_paths_up_end_at_a_control_and_mark_candidate_steps(self):
+        text = self.find("deep", kind="callers")
+        self.assertIn(f"static  [RM control 0x20800123] take {self.starts['take'] + 0xf:#x} -> write ", text)
+        self.assertTrue(text.split("\n")[1].endswith(" -> deep"))
+        text = self.find("hal_a", kind="callers")
+        self.assertIn("static  [no caller found] direct 0x4000 (Clock HAL +0x228) -> hal_a  on GM107,GV100 only", text)
+        self.assertIn("candidate  [no caller found] virtual 0x5000 (Clock HAL +0x228?) -> hal_a", text)
+        self.assertIn("NOT followed: calls through the same slot number on an object of unknown class (hal_a 1)", text)
+        with self.assertRaisesRegex(nv_search.SearchError, "needs value=FUNCTION"):
+            self.find("deep", kind="callers", function="take")
+
+    def test_function_name_gives_the_tables_that_hold_it(self):
+        self.assertIn("In data tables, 1: RM control 0x20800123", self.find("take"))
+        self.assertIn("In data tables, 1: table vtable+0x8", self.find("store"))
 
     def test_paging_covers_everything_once(self):
         whole = [l for l in self.find(mnemonic="mov", limit=200).splitlines() if l.startswith("  0x")]

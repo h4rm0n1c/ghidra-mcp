@@ -578,6 +578,8 @@ async def nv_search(value: str = "", kind: str = "", mnemonic: str = "", pattern
     value: a constant "0x137004", a range "0x1000..0x10c0", a function name (its callers and who takes its address), or an
     object field "ClockManager+0x1090": every access, including those through a pointer into the object that a caller
     passes on, with the call chain; start there for "who writes this field?".
+    kind="callers" with a function name: every entry point that reaches it (RM control, table, named symbol) with one path
+    each, through direct calls and HAL slots; start there for "when does stock do this?". A path is code, not an execution.
     kind: read, write, lea, imm, call or jmp (how the value is used). mnemonic: prefix. pattern: regular expression on the
     operands, e.g. "\\[rbx \\+ 0x40\\]". object_class: only accesses to that class. function: only in this function.
     Results are static analysis of the driver file named in the reply; "?" = inferred class.

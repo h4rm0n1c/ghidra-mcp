@@ -26,7 +26,7 @@ from pathlib import Path
 
 from nv_receiver_index import RET, split_load, ROOT_PARAM
 
-SCHEMA = 2
+SCHEMA = 3
 MAX_VALUES = 12
 MAX_VISITS = 60
 UNKNOWN = frozenset([None])
@@ -328,6 +328,32 @@ def load_object(path):
     return elf["section_bytes"](".text"), relocs, kinds, functions, at
 
 
+def table_refs(path, at):
+    """(function, symbol that holds the pointer, offset in it, RM control id or None) of every function pointer in data."""
+    from _pf_hal_channel_elf import parse_elf64_rm_object
+    elf = parse_elf64_rm_object(Path(path), verify_digest=False)
+    code, out, tables = elf["sections"][".text"][0], [], {elf["sections"][n][0] for n in (".rodata", ".data")}
+    for section in (".rodata", ".data"):
+        body, number = elf["section_bytes"](section), elf["sections"][section][0]
+        owners = sorted((s["st_value"], s["st_size"], s["name"]) for s in elf["symbols"]
+                        if s["st_shndx"] == number and s["st_type"] == 1 and s["st_size"])
+        starts = [o[0] for o in owners]
+        fields = {off: (elf["symbols"][sym], add) for off, sym, kind, add in elf["iter_relocations"](".rela" + section)
+                  if kind == 1}                 # R_X86_64_64
+        for off, (sym, add) in sorted(fields.items()):
+            func = at.get(sym["st_value"] + add) if sym["st_shndx"] == code else None
+            if not func:
+                continue
+            i = bisect.bisect_right(starts, off) - 1
+            held = i >= 0 and off < starts[i] + owners[i][1]
+            # NVOC_EXPORTED_METHOD_DEF: handler, flags, access right, method id (+0x10), size, class info (+0x18), name (+0x20)
+            method = int.from_bytes(body[off + 0x10:off + 0x14], "little")
+            link = fields.get(off + 0x18)
+            control = method if method >> 16 and link and link[0]["st_shndx"] in tables else None
+            out.append((func, owners[i][2] if held else section, off - starts[i] if held else off, control))
+    return out
+
+
 def cover(functions, length):
     """The functions, and the stretches of .text that no function symbol covers (name "")."""
     out, end = [], 0
@@ -385,7 +411,7 @@ def used_params(facts):
     return used
 
 
-def write(path, facts, receivers, base, meta):
+def write(path, facts, receivers, base, meta, tables=()):
     """receivers: connection to the receiver index of the same object."""
     tmp = Path(str(path) + ".tmp")
     tmp.unlink(missing_ok=True)
@@ -405,6 +431,7 @@ def write(path, facts, receivers, base, meta):
         CREATE TABLE hal(class TEXT, slot INT, chip TEXT, func TEXT);
         CREATE TABLE icall(func TEXT, at INT, class TEXT, slot INT, sure INT);
         CREATE TABLE form(class TEXT, status TEXT);
+        CREATE TABLE tableref(func TEXT, holder TEXT, off INT, control INT); -- a pointer to func in .rodata or .data
     """)
     many, classes = db.executemany, Classes(receivers)
     names, used, texts = {row[0] for row in facts}, used_params(facts), {}
@@ -415,6 +442,7 @@ def write(path, facts, receivers, base, meta):
     many("INSERT INTO hal VALUES(?,?,?,?)", hal)
     many("INSERT INTO icall VALUES(?,?,?,?,?)",
          receivers.execute("SELECT func, at, class, slot, sure FROM icall"))
+    many("INSERT INTO tableref VALUES(?,?,?,?)", tables)
     many("INSERT INTO form VALUES(?,?)", receivers.execute("SELECT class, status FROM form").fetchall())
     for ident, (name, start, size, rows, f) in enumerate(facts, 1):
         db.execute("INSERT INTO func VALUES(?,?,?,?)", (ident, name, start + base, size))
@@ -469,7 +497,7 @@ def write(path, facts, receivers, base, meta):
         CREATE INDEX mem_unknown ON mem(off) WHERE class IS NULL;
         CREATE INDEX arg_base ON arg(func, base, off); CREATE INDEX arg_field ON arg(class, off);
         CREATE INDEX esc_base ON esc(func, base, off); CREATE INDEX esc_field ON esc(class, off);
-        CREATE INDEX hal_slot ON hal(class, slot); CREATE INDEX hal_func ON hal(func); CREATE INDEX icall_slot ON icall(slot, class); CREATE INDEX gap_func ON gap(func); ANALYZE;
+        CREATE INDEX hal_slot ON hal(class, slot); CREATE INDEX hal_func ON hal(func); CREATE INDEX tableref_func ON tableref(func); CREATE INDEX icall_slot ON icall(slot, class); CREATE INDEX gap_func ON gap(func); ANALYZE;
     """)
     db.commit()
     db.close()
@@ -512,7 +540,7 @@ def main():
     base = int(smap["image_base"])
     text, relocs, kinds, functions, at = load_object(paths["stock_object"])
     facts = scan(text, relocs, kinds, functions, at, base, args.jobs)
-    meta = write(args.out, facts, receivers, base, {
+    meta = write(args.out, facts, receivers, base, tables=table_refs(paths["stock_object"], at), meta={
         "object_sha256": digest, "object": " ".join([os.path.basename(paths["stock_object"])] +
                                                     re.findall(r"\d{3}\.\d+(?:\.\d+)?", str(paths["stock_object"]))[:1]), "image_base": hex(base), "builder": commit, "vbios_lab": lab.name})
     print(json.dumps(meta, indent=1))

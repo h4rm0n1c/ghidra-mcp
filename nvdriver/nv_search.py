@@ -5,6 +5,7 @@ nor depends on which program is open: each reply names the driver file that it i
 """
 import collections
 import difflib
+import heapq
 import json
 import re
 import sqlite3
@@ -15,7 +16,7 @@ try:
 except ImportError:                             # Python before 3.11
     import sre_parse as re_parser
 
-SCHEMA = 2
+SCHEMA = 3
 MAX_LIMIT = 200
 MAX_CHARS = 24000
 SECONDS = 10
@@ -24,6 +25,8 @@ ARGUMENTS = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
 ACCESS = {"r": "read", "w": "write", "wr": "read+write", "a": "address taken"}
 NUMBER = r"-?0x[0-9a-fA-F]+|-?\d+"
 FIELD = re.compile(rf"(?:([A-Za-z][\w:]*)\s*\+\s*)({NUMBER})$")
+MAX_FAN = 40                                    # a function with more callers is a common helper: the path stops there
+MAX_NODES = 3000
 NEAR = 64                                       # widest access that can start before a field and cover it
 
 
@@ -161,6 +164,102 @@ class Request:
             out.append(f"  {unknown} more calls use slot {slot:#x} of an object whose class is not known (stock_callsites lists them).")
         return out
 
+    def held(self, name):
+        """Where data tables hold this function: 'RM control 0x20809004' or 'table SYMBOL+0x40'."""
+        return [f"RM control {control:#x}" if control else f"table {holder}+{off:#x}" for holder, off, control in
+                self.rows("SELECT holder, off, control FROM tableref WHERE func=? ORDER BY control IS NULL, holder, off", name)]
+
+    # Paths up
+
+    def edges(self, name):
+        """[(caller, call address, candidate?, chips or None, text)]: direct calls, then calls through HAL slots."""
+        start = self.function(name)[2]
+        out = [(func, at, False, None, "") for func, at in self.rows(
+            "SELECT func.name, insn.at FROM val JOIN insn ON insn.at=val.at JOIN func ON func.id=insn.func "
+            "WHERE value=? AND kind='call' ORDER BY insn.at", start) if func and func != name]
+        slots = collections.defaultdict(set)
+        for cls, slot, chip in self.rows("SELECT class, slot, chip FROM hal WHERE func=?", name):
+            slots[(cls, slot)].add(chip)
+        unknown = 0
+        for (cls, slot), chips in slots.items():
+            for func, at, sure in self.rows("SELECT func, at, sure FROM icall WHERE class=? AND slot=? ORDER BY at", cls, slot):
+                candidate = not (sure and self.index.forms.get(cls) == "verified")
+                out.append((func, at, candidate, frozenset(chips), f"{cls} HAL {slot:+#x}"))
+            unknown += self.rows("SELECT COUNT(*) FROM icall WHERE class IS NULL AND slot=?", slot)[0][0]
+        return out, unknown
+
+    def callers(self, name, depth, offset, limit):
+        """Every entry point that reaches a function, one path each: the one with the fewest candidate steps, then the shortest."""
+        name = self.function(name)[1]
+        every = frozenset(self.index.chips)
+        queue, serial = [(0, 0, 0, name, every, None)], 0
+        seen, entries, hubs, deep, loose = collections.defaultdict(set), {}, {}, set(), {}
+        done = 0
+        while queue and done < MAX_NODES:
+            guesses, steps, _n, func, chips, path = heapq.heappop(queue)
+            first = func not in seen
+            if not first and chips <= seen[func]:
+                continue
+            seen[func] |= chips
+            done += 1
+            edges, unknown = self.edges(func)
+            if unknown and first:
+                loose[func] = unknown
+            reasons = self.held(func)
+            controls = [r for r in reasons if r.startswith("RM")]
+            why = ", ".join((controls or reasons)[:3]) + (f" and {len(controls or reasons) - 3} more" if len(controls or reasons) > 3 else "")
+            if not re.fullmatch(r"_nv\d+rm", func):
+                why = "named symbol" + (", " + why if why else "")
+            up = [e for e in edges if e[3] is None or e[3] & chips]
+            if not up and not why:
+                slot = self.binding(func)
+                taken = self.rows("SELECT DISTINCT func.name FROM val JOIN insn ON insn.at=val.at JOIN func ON func.id=insn.func "
+                                  "WHERE value=? AND kind!='call' LIMIT 3", self.function(func)[2]) if not slot else []
+                why = f"only through{slot}, no call on a known object" if slot else \
+                    f"address taken by {', '.join(t for t, in taken)}" if taken else "no caller found"
+            if why and first:
+                entries[func] = (guesses, steps, why, chips, path)
+            if len({e[0] for e in up}) > MAX_FAN and func != name:
+                hubs[func] = len({e[0] for e in up})
+                continue
+            if steps >= depth:
+                deep |= {func} if up else set()
+                continue
+            for caller, at, candidate, on, text in up:
+                serial += 1
+                both = chips & on if on else chips
+                if not both <= seen.get(caller, set()):
+                    heapq.heappush(queue, (guesses + candidate, steps + 1, serial, caller, both, (caller, at, candidate, text, path)))
+        ranked = sorted(entries.items(), key=lambda e: (e[1][0], e[1][1], e[0]))
+        sound = sum(1 for _f, e in ranked if not e[0])
+        lines = []
+        for func, (guesses, _steps, why, chips, path) in ranked[offset:offset + limit]:
+            text = []
+            while path:
+                caller, at, candidate, how, path = path
+                text.append(f"{caller} {at:#x}" + (f" ({how}{'?' if candidate else ''})" if how else ""))
+            line = f"{'candidate' if guesses else 'static'}  [{why}] " + " -> ".join(text + [name])
+            lines.append(line + ("" if chips == every else f"  on {','.join(c for c in self.index.chips if c in chips)} only"))
+            if sum(map(len, lines)) > MAX_CHARS:
+                lines.pop()
+                break
+        out = [f"Up from {name}{self.binding(name)}: {len(ranked)} entry points, {sound} by static calls only, {len(ranked) - sound} with a "
+               f"candidate step (?); {self.index.about(self.other)}"] + lines
+        if offset + len(lines) < len(ranked):
+            out.append(f"{len(ranked) - offset - len(lines)} more: offset={offset + len(lines)}")
+        out.append("static = each call is in the code and its target is known. candidate = the class of an object was inferred. "
+                   "Neither shows that a call runs, or when. One path per entry point; others can exist.")
+        if loose:
+            near = ", ".join(f"{f} {n}" for f, n in list(loose.items())[:6])
+            out.append(f"NOT followed: calls through the same slot number on an object of unknown class ({near}{' ...' if len(loose) > 6 else ''}).")
+        if hubs:
+            out.append("Common helpers, path stops: " + ", ".join(f"{f} ({n} callers)" for f, n in list(hubs.items())[:8]) + (" ..." if len(hubs) > 8 else ""))
+        if deep:
+            out.append(f"{len(deep)} functions at depth {depth} have more callers; ask again from one of them: {', '.join(sorted(deep)[:4])}")
+        if done >= MAX_NODES:
+            out.append(f"Stopped after {MAX_NODES} functions: the list is not complete.")
+        return "\n".join(out)
+
     def insn(self, at):
         mnem, ops = self.rows("SELECT mnem, ops FROM insn JOIN text ON text.id=insn.text WHERE at=?", at)[0]
         return f"{at:#x}  {mnem} {ops}".rstrip()
@@ -184,7 +283,7 @@ class Request:
             args += [low, high]
         if kind:
             if kind not in KINDS:
-                raise SearchError(f"kind must be one of {', '.join(KINDS)}")
+                raise SearchError(f"kind must be one of {', '.join(KINDS)} or callers")
             if not value:
                 raise SearchError("kind needs a value: it says how the instruction uses that constant")
             where.append("val.kind IN (%s)" % ",".join("?" * len(KINDS[kind])))
@@ -215,8 +314,9 @@ class Request:
         found = self.rows(f"SELECT DISTINCT insn.at, insn.func FROM {joins} WHERE {' AND '.join(where)} ORDER BY insn.at", *args)
         out = [f"{len(found)} instructions in {len({f for _a, f in found})} functions; {self.index.about(self.other)}"]
         if value and not re.match(r"[0-9]", value):
-            out.append("From code only: references from data tables (HAL tables, vtables) are not indexed.")
             out += self.slot_callers(value)
+            held = self.held(value)
+            out += [f"In data tables, {len(held)}: " + "; ".join(held[:12]) + (" ..." if len(held) > 12 else "")] if held else []
         last, size = None, 0
         shown = 0
         for at, func in found[offset:offset + limit]:
@@ -391,4 +491,8 @@ def search(index, value="", kind="", mnemonic="", pattern="", cls="", function="
             if mnemonic or pattern or cls or function:
                 raise SearchError("CLASS+OFFSET works with kind, offset and limit only")
             return request.field(field[1], number(field[2]), kind, depth, offset, limit)
+        if kind == "callers":
+            if mnemonic or pattern or cls or function or not value:
+                raise SearchError("kind=callers needs value=FUNCTION, and works with offset and limit only")
+            return request.callers(value.strip(), 12, offset, limit)
         return request.instructions(value.strip(), kind, mnemonic, pattern, cls, function, offset, limit)
