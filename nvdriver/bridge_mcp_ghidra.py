@@ -716,7 +716,7 @@ def disassemble_function(address: str, offset: int = 0, limit: int = 50, start_a
 def search_function_disassembly(address: str, mnemonic: str | None = None, operand_pattern: str | None = None,
                                 operand_match_mode: str = "substring", max_results: int = 200, context: int = 0,
                                 include_bytes: bool = False) -> dict:
-    """Only the instructions of one function that match, e.g. operand_pattern "+ 0x2e7]", "0x1373f0|0x132040"
+    """Only the instructions of one function (address or name) that match, e.g. operand_pattern "+ 0x2e7]", "0x1373f0|0x132040"
     (operand_match_mode="regex"), "R12", or a callee name; mnemonic is a prefix such as "CALL".
 
     context=6 adds the instructions around each match (">" marks matches): use it for call argument setup.

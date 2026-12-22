@@ -20,6 +20,7 @@ MAX_LIMIT = 200
 MAX_CHARS = 24000
 SECONDS = 10
 KINDS = {"read": ("r", "rw"), "write": ("w", "rw"), "lea": ("lea",), "imm": ("imm",), "call": ("call",), "jmp": ("jmp",)}
+ARGUMENTS = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
 ACCESS = {"r": "read", "w": "write", "wr": "read+write", "a": "address taken"}
 NUMBER = r"-?0x[0-9a-fA-F]+|-?\d+"
 FIELD = re.compile(rf"(?:([A-Za-z][\w:]*)\s*\+\s*)({NUMBER})$")
@@ -262,8 +263,9 @@ class Request:
             through.append((node, func, base, rest, rows))
         body = []
         for node, func, base, rest, rows in through:
-            what = f"argument {int(base[1]) + 1}" if base[0] == "p" else f"the result of {base[2:]}"
-            body.append(f"{func}{self.binding(func)}: {what} is {cls}+{off - rest:#x}, so +{rest:#x} is the field")
+            what = f"argument {int(base[1]) + 1} ({ARGUMENTS[int(base[1])]})" if base[0] == "p" else f"the result of {base[2:]}"
+            body.append(f"{func}{self.binding(func)}: when called as below, {what} points to {cls}+{off - rest:#x}, inside the "
+                        f"object; +{rest:#x} from there is the field")
             body += ["  " + self.show(r, rest, None) for r in rows]
             body.append("  by " + self.chain(nodes, node))
             if len(node["from"]) > 1:
@@ -282,7 +284,7 @@ class Request:
         tail.append(f"Object not known: {len(unknown)} more accesses at +{off:#x} in {len({f for _a, f in unknown})} functions; most use "
                     f"other objects. List them with value=\"{off:#x}\".")
         tail.append("Not covered at all: pointers passed on the stack, and copies through memcpy-like helpers. No hit is not proof.")
-        tail.append('"?" = class or call target inferred; "on some path" = the register can also hold another value.')
+        tail.append('Other callers can pass other objects. "?" = class or call target inferred; "on some path" = the register can also hold another value.')
         everything = (["Direct"] + lines if lines else []) + (["Through a pointer"] + body if body else [])
         page, size = [], 0
         for line in everything[offset:offset + limit]:

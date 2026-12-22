@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -90,6 +91,8 @@ class Knowledge:
         if not path.is_file():
             raise RuntimeError(f"NVIDIA names are not available: no receiver index at {path}; build it with "
                                "nv_receiver_index.py")
+        # One connection for all threads: a statement that two threads step at once gives rows of the wrong query.
+        self._lock = threading.RLock()
         self.db = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, check_same_thread=False)
         self.meta = {k: json.loads(v) for k, v in self.db.execute("SELECT key, value FROM meta")}
         if self.meta.get("schema") != 1:
@@ -121,17 +124,19 @@ class Knowledge:
                                f"this reply is from {program or 'a program without a recorded sha256'}")
 
     def rows(self, sql, *args):
-        return self.db.execute(sql, args).fetchall()
+        with self._lock:
+            return self.db.execute(sql, args).fetchall()
 
-    def fields(self, cls, off):
-        return self._fields.lookup(object=cls, offset=hex(off))
+    def fields(self, cls, off=None):
+        with self._lock:                        # vbios-lab's module fills its caches on first use
+            return self._fields.lookup(object=cls, **({} if off is None else {"offset": hex(off)}))
 
     def member_offset(self, cls, member):
         """Offset of a member the Ghidra database already names (child pointer, HAL slot, registry field), or None."""
         name = member.removesuffix("_i")
         found = {off for off, (child, _c) in self.children.items() if cls == GPU and self.member_class.get(member) == child}
         found = found or {s for s, in self.rows("SELECT DISTINCT slot FROM hal WHERE class=? AND func=?", cls, member)}
-        found = found or {int(r["offset"], 16) for r in self._fields.lookup(object=cls) if r["name"] == name}
+        found = found or {int(r["offset"], 16) for r in self.fields(cls) if r["name"] == name}
         return found.pop() if len(found) == 1 else None
 
     def targets(self, cls, slot):

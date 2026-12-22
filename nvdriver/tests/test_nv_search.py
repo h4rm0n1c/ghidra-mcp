@@ -88,18 +88,18 @@ class SearchTests(unittest.TestCase):
     def test_field_writers_through_a_pointer_that_only_one_branch_takes(self):
         text = self.find("Clock+0x1090", kind="write")
         self.assertIn("0 direct accesses", text)
-        self.assertIn("write: argument 4 is Clock+0x1050, so +0x40 is the field", text)
+        self.assertIn("write: when called as below, argument 4 (rcx) points to Clock+0x1050, inside the object; +0x40 from there is the field", text)
         self.assertIn("dword ptr [rcx + 0x40], eax   ; write", text)
         self.assertIn("8 bytes from 0x4 before the field", text)            # the wide clear covers it
         self.assertIn(f"by take {self.starts['take'] + 0xf:#x} on some path", text)
         self.assertNotIn("deep:", text)                                     # it only reads
-        self.assertIn("user: the result of getter is Clock+0x1050", text)
+        self.assertIn("user: when called as below, the result of getter points to Clock+0x1050", text)
 
     def test_field_readers_follow_a_moved_pointer_and_a_hal_slot(self):
         text = self.find("clock+0x1090", kind="read")
-        self.assertIn("deep: argument 4 is Clock+0x1060, so +0x30 is the field", text)
+        self.assertIn("deep: when called as below, argument 4 (rcx) points to Clock+0x1060, inside the object; +0x30 from there is the field", text)
         self.assertIn("<- take", text)
-        self.assertIn("hal_a [Clock HAL +0x228: GM107-GV100]: argument 3 is Clock+0x1050", text)
+        self.assertIn("hal_a [Clock HAL +0x228: GM107-GV100]: when called as below, argument 3 (rdx) points to Clock+0x1050", text)
         self.assertIn("(Clock HAL +0x228?)", text)                          # the receiver is only a candidate
         self.assertIn("1 direct accesses in 1 functions", text)
 

@@ -223,7 +223,7 @@ def run(args):
 
         # Targeted disassembly: matches with context, what sits behind the thunk, and the count left out.
         call_method = function_address(srv, "call_method")
-        r = srv.get("search_function_disassembly", address=call_method, operand_pattern="0x470", context=1)
+        r = srv.get("search_function_disassembly", address="call_method", operand_pattern="0x470", context=1)
         rows = r.get("instructions", [])
         check("search_function_disassembly returns matches, context and counts",
               r.get("total_matched", 0) >= 1 and any(i.get("match") and "0x470" in i["operands"] for i in rows)

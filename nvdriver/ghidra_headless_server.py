@@ -1194,8 +1194,9 @@ class GhidraAPI:
         call or jump target. context adds that many instructions before and after each match (rows without
         "match"). total_scanned minus returned_count is what was left out.
         """
-        addr = self.program.getAddressFactory().getAddress(address_str)
-        fn = self._function_manager.getFunctionContaining(addr) if addr is not None else None
+        fn = self._find_function_by_name(address_str)      # before the address: a name such as "add" is also hex
+        addr = self.program.getAddressFactory().getAddress(address_str) if fn is None else None
+        fn = self._function_manager.getFunctionContaining(addr) if addr is not None else fn
         if fn is None:
             return json.dumps({"error": f"No function at {address_str}"})
         try:

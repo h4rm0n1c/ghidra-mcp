@@ -229,5 +229,20 @@ class Scan(unittest.TestCase):
         self.assertEqual(out["mem"], [(7, "?", 0x10, 4, "r")])
 
 
+
+
+class Threads(Base):
+    def test_parallel_lookups_never_mix_their_rows(self):
+        """The read-only bridge runs calls in threads; without a lock rows of another query came back."""
+        from concurrent.futures import ThreadPoolExecutor
+        k = nv_analysis.Knowledge(self.dir.name, self.path)
+        ask = [lambda: k.targets("OBJVBIOS", 0x138), lambda: k.targets("OBJGPU", 0x2e0), lambda: k.param("child", 1),
+               lambda: k.rows("SELECT func, idx FROM param ORDER BY func, idx"), lambda: k.targets("OBJGPU", 1)]
+        want = [f() for f in ask]
+        with ThreadPoolExecutor(16) as pool:
+            got = list(pool.map(lambda i: ask[i % len(ask)]() == want[i % len(ask)], range(20000)))
+        self.assertTrue(all(got), f"{got.count(False)} of {len(got)} lookups differ")
+
+
 if __name__ == "__main__":
     unittest.main()
