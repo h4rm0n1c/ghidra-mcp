@@ -62,16 +62,32 @@ The `scripts` key sets the GhidraScript folder for `run_script` and
 
 ### Optional NVIDIA analysis layer
 
-The NVIDIA-specific `nv_decompile`, `nv_opacity`, and `nv_apply` tools are
-disabled by default. To enable them, set `GHIDRA_MCP_VBIOS_LAB_DIR` to the
-root of a configured vbios-lab checkout before starting the bridge. The
-adapter reads its knowledge at runtime and does not copy that data into this
-repository. `nv_apply` defaults to `dry_run=true`; non-dry runs write plate
-comments and append a JSONL ledger to
-`~/.local/state/ghidra-mcp-nvdriver/nv-apply.jsonl`, overridable with
-`GHIDRA_MCP_NV_APPLY_LEDGER`. Opacity is a pattern-based triage metric; a
-matched GPU child offset does not prove that every expression using that
-offset has a GPU receiver. Review per-fact provenance and chip disagreement.
+`nv_decompile` returns the decompiled C with names added as `/*@name*/`
+comments (object classes, fields, HAL targets, registers, controls, status
+codes) and a footer with the counts of what has no name and every conflict.
+Offsets are never replaced: removing the `/*@..*/` comments gives the raw text.
+`?` marks an inferred name. `disassemble_function`,
+`search_function_disassembly` and `disassemble_range` use the same names.
+
+It needs two things; without them the tools say why and return plain output.
+
+- `GHIDRA_MCP_VBIOS_LAB_DIR`: a vbios-lab checkout (field registry, read only).
+- The receiver index, a SQLite file at `GHIDRA_MCP_NV_INDEX` (default
+  `~/.cache/ghidra-mcp-nvdriver/nv-receivers.sqlite`). Build it once for each
+  vbios-lab release, with a Python that has capstone and unicorn:
+
+```sh
+python3 nv_receiver_index.py --vbios-lab "$GHIDRA_MCP_VBIOS_LAB_DIR" --ogkm OGKM_TREE --out INDEX.sqlite
+```
+
+A class is given to an argument only when it follows from a GPU HAL binding, an
+exported control handler, the register aperture, a child pointer load or a
+caller, and no other site disagrees. `nv_decompile(detail="param_1")` shows the
+chain.
+
+`nv_apply` defaults to `dry_run=true`; other runs write plate comments and
+append to `~/.local/state/ghidra-mcp-nvdriver/nv-apply.jsonl`
+(`GHIDRA_MCP_NV_APPLY_LEDGER`).
 
 Claude Code:
 

@@ -28,8 +28,6 @@ bridge = importlib.import_module("bridge_mcp_ghidra")
 
 class NvBridgeTests(unittest.TestCase):
     def _run_apply(self, requested="0x663ca010", previous="Prior comment", replace=False):
-        annotated = {"decompile": "rewritten body plus a long tail", "comments": ["/* generated field note */"],
-                     "facts": [], "opacity": {}}
         raw = {"name": "_nv040294rm", "address": requested, "decompiled": "original body"}
         batches, reads = [], []
         def post(endpoint, payload):
@@ -41,7 +39,7 @@ class NvBridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(bridge, "_nv_knowledge", return_value=object()), \
              patch.object(bridge, "_nv_get_text", return_value=raw), \
-             patch.object(bridge.nv_analysis, "annotate", return_value=annotated), \
+             patch.object(bridge.nv_analysis, "plate", return_value=["/* generated field note */"]), \
              patch.object(bridge, "_nv_resolve_entry", return_value={"address": "0x066829a0", "name": "_nv040294rm"}), \
              patch.object(bridge, "safe_post_json_result", side_effect=post), \
              patch.dict(os.environ, {"GHIDRA_MCP_NV_APPLY_LEDGER": os.path.join(directory, "ledger.jsonl")}):
@@ -56,7 +54,6 @@ class NvBridgeTests(unittest.TestCase):
         self.assertEqual(comment["address"], "0x066829a0")
         self.assertIn("Prior comment", comment["comment"])
         self.assertIn("/* generated field note */", comment["comment"])
-        self.assertNotIn("rewritten body", comment["comment"])
         self.assertEqual(reads, ["0x066829a0"])
         self.assertIn('"previous_plate_comment": "Prior comment"', ledger)
 
@@ -76,7 +73,8 @@ class NvBridgeTests(unittest.TestCase):
                  {"accepted": True, "job_id": "failed"}, {"accepted": True, "job_id": "ok"}]), \
              patch.object(bridge.nv_analysis, "wait_job", side_effect=[
                  {"error": "timeout"}, {"decompiled": "code", "name": "measured"}]), \
-             patch.object(bridge.nv_analysis, "annotate", return_value={"opacity": {"total": 4}, "facts": []}):
+             patch.object(bridge.nv_analysis, "Function") as function:
+            function.return_value.counts.return_value = ({"offsets": {"unknown": 4}, "calls": {}}, {})
             result = bridge.nv_opacity(["bad", "measured"])
         self.assertEqual([row["function"] for row in result["functions"]], ["measured", "bad"])
 
@@ -87,6 +85,22 @@ class NvBridgeTests(unittest.TestCase):
              patch.object(bridge.nv_analysis, "wait_job", return_value={"error": "timeout"}) as wait:
             bridge.nv_opacity("f")
         self.assertEqual(wait.call_args.kwargs["timeout"], 60)
+
+    def test_without_vbios_lab_nv_decompile_gives_the_plain_decompile_and_the_reason(self):
+        with patch.object(bridge, "_NV_KNOWLEDGE", None), patch.object(bridge, "VBIOS_LAB_DIR", ""), \
+             patch.object(bridge, "_nv_get_text", return_value={"name": "f", "decompiled": "int f(void)\n\n{\n}\n"}):
+            text = bridge.nv_decompile(name="f")
+            self.assertEqual(bridge.nv_decompile(name="f", raw=True), "int f(void)\n\n{\n}\n")
+        self.assertTrue(text.startswith("int f(void)\n\n{\n}\n"))
+        self.assertIn("GHIDRA_MCP_VBIOS_LAB_DIR is not set", text)
+
+    def test_an_annotation_failure_still_gives_the_plain_decompile(self):
+        with patch.object(bridge, "_nv_knowledge", return_value=object()), \
+             patch.object(bridge, "_nv_get_text", return_value={"name": "f", "decompiled": "int f(void)"}), \
+             patch.object(bridge.nv_analysis, "render", side_effect=KeyError("x")):
+            text = bridge.nv_decompile(name="f")
+        self.assertIn("int f(void)", text)
+        self.assertIn("Annotation failed", text)
 
 
 if __name__ == "__main__":

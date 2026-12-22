@@ -1041,12 +1041,14 @@ class GhidraAPI:
                     bytes_str = ""
             except Exception:
                 bytes_str = ""
-            all_instructions.append({
+            row = {
                 "address": str(ia),
                 "bytes": bytes_str,
                 "mnemonic": mnemonic,
                 "operands": op_str,
-            })
+            }
+            row.update(self._branch_target(instr))
+            all_instructions.append(row)
 
         total = len(all_instructions)
         if limit > 0:
@@ -1064,6 +1066,117 @@ class GhidraAPI:
         if resolved_start_address is not None:
             result["resolved_start_address"] = resolved_start_address
         return json.dumps(result)
+
+    def _branch_target(self, instr):
+        """{"target": name} for a CALL/JMP to a function; "via" adds the load that set a retpoline thunk's register."""
+        if not instr.getFlowType().isCall() and not instr.getFlowType().isJump():
+            return {}
+        for ref in instr.getReferencesFrom():
+            fn = self._function_manager.getFunctionAt(ref.getToAddress())
+            if fn is None:
+                continue
+            name = str(fn.getName())
+            prefix = "__x86_indirect_thunk_"
+            if not name.startswith(prefix):
+                return {"target": name}
+            register = name[len(prefix):].upper()
+            out = {"target": name}
+            previous = instr.getPrevious()
+            for _ in range(12):
+                if previous is None or previous.getFlowType().isCall() or previous.getFlowType().isJump():
+                    break
+                if register in [str(r) for r in previous.getResultObjects()]:
+                    if previous.getMnemonicString() == "MOV":
+                        out["via"] = f"{previous.getDefaultOperandRepresentation(1)} @{previous.getMinAddress()}"
+                    break
+                previous = previous.getPrevious()
+            return out
+        return {}
+
+    def _instruction_row(self, instr):
+        raw, actual = self._read_raw_bytes(instr.getMinAddress(), int(instr.getLength()))
+        ops = [str(instr.getDefaultOperandRepresentation(i)) for i in range(instr.getNumOperands())]
+        return {"address": str(instr.getMinAddress()), "bytes": " ".join(f"{b:02x}" for b in raw[:actual]),
+                "mnemonic": str(instr.getMnemonicString()), "operands": ", ".join(o for o in ops if o),
+                **self._branch_target(instr)}
+
+    def search_function_disassembly(self, address_str, mnemonic=None, operand_pattern=None,
+                                    operand_match_mode="substring", max_results=200, context=0):
+        """Search the instructions of one function (ported from flextalk/, same arguments).
+
+        operand_pattern is matched against the operand text of disassemble_function and against the name of a
+        call or jump target. context adds that many instructions before and after each match (rows without
+        "match"). total_scanned minus returned_count is what was left out.
+        """
+        addr = self.program.getAddressFactory().getAddress(address_str)
+        fn = self._function_manager.getFunctionContaining(addr) if addr is not None else None
+        if fn is None:
+            return json.dumps({"error": f"No function at {address_str}"})
+        try:
+            max_results = max(1, min(int(max_results), 1000))
+            context = max(0, min(int(context), 20))
+        except (TypeError, ValueError):
+            return json.dumps({"error": "max_results and context must be integers"})
+        mode = str(operand_match_mode or "substring").strip().lower()
+        if mode not in ("substring", "regex"):
+            return json.dumps({"error": "operand_match_mode must be substring or regex"})
+        pattern = str(operand_pattern) if operand_pattern else ""
+        import re
+        try:
+            regex = re.compile(pattern if mode == "regex" else re.escape(pattern), re.IGNORECASE)
+        except re.error as exc:
+            return json.dumps({"error": f"Invalid operand regex: {exc}"})
+        prefix = str(mnemonic).strip().upper() if mnemonic else ""
+
+        scanned = matched = 0
+        hits, instructions = [], []
+        for instr in self._listing.getInstructions(fn.getBody(), True):
+            instructions.append(instr)
+            scanned += 1
+            if prefix and not str(instr.getMnemonicString()).upper().startswith(prefix):
+                continue
+            if pattern:
+                text = ", ".join(str(instr.getDefaultOperandRepresentation(i)) for i in range(instr.getNumOperands()))
+                if not regex.search(text) and not regex.search(self._branch_target(instr).get("target", "")):
+                    continue
+            matched += 1
+            if len(hits) < max_results:
+                hits.append(scanned - 1)
+        shown = sorted({k for h in hits for k in range(max(0, h - context), min(scanned, h + context + 1))})
+        chosen = set(hits)
+        rows = [{**self._instruction_row(instructions[k]), **({"match": True} if context and k in chosen else {})}
+                for k in shown]
+        return json.dumps({
+            "function": fn.getName(), "entry": str(fn.getEntryPoint()),
+            "mnemonic": prefix or None, "operand_pattern": pattern or None, "operand_match_mode": mode,
+            "total_scanned": scanned, "total_matched": matched, "matches_returned": len(hits),
+            "returned_count": len(rows), "truncated": matched > len(hits), "instructions": rows,
+        })
+
+    def disassemble_range(self, address_str, count=20):
+        """Decode a bounded run of instructions from any code address, not limited to a function
+        (ported from flextalk/, same arguments)."""
+        addr = self.program.getAddressFactory().getAddress(address_str)
+        if addr is None:
+            return json.dumps({"error": f"Invalid address: {address_str}"})
+        try:
+            count = max(1, min(int(count), 1000))
+        except (TypeError, ValueError):
+            return json.dumps({"error": "count must be an integer"})
+        instr = self._listing.getInstructionContaining(addr)
+        resolution = "containing" if instr is not None else "next"
+        instr = instr or self._listing.getInstructionAfter(addr)
+        if instr is None:
+            return json.dumps({"error": f"No instruction at or after {address_str}"})
+        rows = []
+        while instr is not None and len(rows) < count:
+            rows.append(self._instruction_row(instr))
+            instr = self._listing.getInstructionAfter(instr.getMinAddress())
+        return json.dumps({
+            "requested_address": address_str, "resolved_start_address": rows[0]["address"], "resolution": resolution,
+            "returned_count": len(rows), "next_address": str(instr.getMinAddress()) if instr is not None else None,
+            "instructions": rows,
+        })
 
     def list_classes(self, offset=0, limit=100):
         """List classes/namespaces via Symbol.getParentNamespace() — the real
@@ -8539,7 +8652,7 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                     "searchFunctions", "get_function_by_address",
                     "get_current_address", "get_current_function",
                     "list_functions", "decompile_function",
-                    "disassemble_function", "xrefs_to", "xrefs_from",
+                    "disassemble_function", "search_function_disassembly", "disassemble_range", "xrefs_to", "xrefs_from",
                     "function_xrefs", "strings", "decompile",
                     "list_programs", "switch_program",
                     "list_projects", "switch_project", "import_program",
@@ -8593,6 +8706,8 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                         {"path": "/find_next_symbol", "params": {"address": "hex str", "direction": "'forward'|'backward' (forward)", "element_size": "int (optional)"}, "description": "Find the nearest defined symbol (function/label/data) strictly after/before an address, with distance_bytes. When element_size is given (e.g. 4 for uint32[], 12 for a struct), also computes elements_to_next and remainder_bytes for table-geometry work."},
                         {"path": "/function_xrefs", "params": {"name": "str or hex addr", "offset": "int (0)", "limit": "int (100)"}, "description": "Get xrefs to a named function or address"},
                         {"path": "/disassemble_function", "params": {"address": "hex str", "offset": "int (0)", "limit": "int (0)", "start_address": "hex str (optional)"}, "description": "Disassemble function, paginate by instruction index (offset) or hex address (start_address). start_address snaps to the nearest instruction at or before the given address (no need to hit an exact instruction boundary); the response's resolved_start_address field shows what it snapped to."},
+                        {"path": "/search_function_disassembly", "params": {"address": "hex str", "mnemonic": "str prefix (optional)", "operand_pattern": "str (optional)", "operand_match_mode": "substring|regex (substring)", "max_results": "int (200, maximum 1000)", "context": "int (0, maximum 20)"}, "description": "Instructions of one function whose operands or call-target name match."},
+                        {"path": "/disassemble_range", "params": {"address": "hex str", "count": "int (20, maximum 1000)"}, "description": "Consecutive instructions from any code address."},
                         {"path": "/classes", "params": {"offset": "int (0)", "limit": "int (100)"}, "description": "List class names mined from debug strings"},
                         {"path": "/list_class_methods", "params": {"class_name": "str", "offset": "int (0)", "limit": "int (500)"}, "description": "Complete method list (name + address) for ONE class/namespace, no caps -- /classes truncates every class to 10 method NAMES (no addresses) and 3 sample addresses total. Resolves the real Ghidra namespace and lists every direct-child Function symbol."},
                         {"path": "/segments", "params": {"offset": "int (0)", "limit": "int (100)"}, "description": "List memory segments"},
@@ -8829,6 +8944,12 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                     int(p("offset", 0)), int(p("limit", 100))),
                 "data": lambda: self.api.list_data(
                     int(p("offset", 0)), int(p("limit", 100))),
+                "search_function_disassembly":
+                    lambda: self.api.search_function_disassembly(
+                        p("address"), p("mnemonic"), p("operand_pattern"),
+                        p("operand_match_mode", "substring"), p("max_results", "200"), p("context", "0")),
+                "disassemble_range":
+                    lambda: self.api.disassemble_range(p("address"), p("count", "20")),
                 "disassemble_function":
                     lambda: self.api.disassemble_function(
                         p("address"), int(p("offset", 0)), int(p("limit", 0)),

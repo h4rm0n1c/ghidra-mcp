@@ -1,199 +1,197 @@
-import unittest
+import json
 import os
+import sqlite3
 import sys
 import tempfile
-from unittest.mock import patch
+import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import nv_analysis
+import nv_receiver_index as index
+
+FIELDS = '''
+ROWS = [("OBJVBIOS", 0x10, "header_version", "D"), ("OBJGPU", 0x915, "IS_CONNECTED", "I"),
+        ("OBJVBIOS", 0x20, "name_a", "D"), ("OBJVBIOS", 0x20, "name_b", "D")]
+def lookup(object=None, offset=None, chip=None):
+    return [{"object": o, "offset": hex(f), "name": n, "evidence_tag": t, "meaning": "m", "citation": "c"}
+            for o, f, n, t in ROWS if o == object and (offset is None or f == int(offset, 0))]
+'''
 
 
-class FakeKnowledge:
-    def gpu_children(self):
-        return {"tags": {
-            "ChipA": {"children": [{"gpu_offset": "0x500", "name": "Widget"}]},
-            "ChipB": {"children": [{"gpu_offset": "0x500", "name": "Widget"}]},
-        }}
-
-    def callsites(self, caller):
-        return {"callsites": [{"displacement": "0x48", "receiver": {"class": "Widget"}}]}
-
-    def hal_slot(self, object_name, slot):
-        return {"tags": {"ChipA": "fn_target"}}
-
-    def registers(self, addresses):
-        return {str(address): {"ChipA": {"name": "SYNTH_REG"}} for address in addresses}
-
-    def stock_fields(self, object_name, offset):
-        facts = {("OBJDCB", "0x17c"): "dcb_header_version", ("OBJVBIOS", "0x510"): "dcb_header_version"}
-        facts.update({("KernelFifo", "0x44c"): "capability_flag_44c",
-                      ("KernelFifo", "0x44d"): "capability_flag_44d",
-                      ("KernelGmmu", "0x6728"): "bHugePageSupported"})
-        if object_name is None:
-            candidates = {0x44c: "KernelFifo", 0x44d: "KernelFifo"}
-            cls = candidates.get(int(offset, 0))
-            return {"fields": ([{"object": cls, "offset": offset}] if cls else [])}
-        if offset is None:
-            return {"fields": [{"object": obj, "offset": off, "name": name, "evidence_tag": "D"}
-                               for (obj, off), name in facts.items() if obj == object_name]}
-        name = facts.get((object_name, offset))
-        return {"fields": ([{"name": name, "evidence_tag": "D"}] if name else [])}
-
-    def register_refs(self, caller):
-        return [{"address": 0x900, "caller": caller, "helper": "fn_helper", "status": "constant"}]
+def call(target, *args, value=None, at=1):
+    return (at, target, value, [(a, 0) if isinstance(a, str) else a for a in args] + [None] * (6 - len(args)))
 
 
-class NvAnalysisTests(unittest.TestCase):
-    def test_disabled_by_default(self):
-        with self.assertRaisesRegex(RuntimeError, "disabled"):
-            nv_analysis.VbiosKnowledge("")
+def func(mem=(), calls=(), rets=()):
+    return (0, {"mem": [(at, base, off, size, rw) for at, base, off, size, rw in mem], "calls": list(calls),
+                "rets": list(rets)})
 
-    def test_vbioslab_path_is_appended(self):
-        with tempfile.TemporaryDirectory() as root:
-            os.mkdir(os.path.join(root, "vbioslab"))
-            module = object()
-            added_path = os.path.join(root, "vbioslab")
-            with patch.object(nv_analysis.importlib, "import_module", return_value=module):
-                knowledge = nv_analysis.VbiosKnowledge(root)
-            self.assertEqual(sys.path[-1], added_path)
-            self.assertIs(knowledge.server, module)
-            sys.path.remove(added_path)
 
-    def test_resolves_child_slot_and_register_with_provenance(self):
-        code = """void f(long *param_1) {
-  x = *(long *)(param_1 + 0x500);
-  (**(code **)(param_1 + 0x48))(x);
-  REG_READ(0x00000900);
-}"""
-        facts, annotations = nv_analysis.facts_for(code, "f", FakeKnowledge())
-        child = next(f for f in facts if f["kind"] == "objgpu_child")
-        call = next(f for f in facts if f["kind"] == "indirect_call")
-        register = next(f for f in facts if f["kind"] == "register")
-        self.assertTrue(child["resolved"])
-        self.assertEqual(child["classes_by_chip"], {"ChipA": "Widget", "ChipB": "Widget"})
-        self.assertTrue(call["resolved"])
-        self.assertEqual(call["bindings"][0]["function"], "fn_target")
-        self.assertTrue(register["resolved"])
-        self.assertTrue(all("provenance" in fact for fact in facts))
-        self.assertGreater(len(annotations), 0)
+SCAN = {
+    # bound in the GPU HAL: p0 is OBJGPU; passes its VBIOS child on, with a leftover value in the third register
+    "root": func([(0x10, "p0", 0x20c8, 8, "r")], [call("child", "p0", "[p0+20c8]", "[p0+1f70]", at=0x14)]),
+    "child": func([(0x20, "p0", 0x915, 1, "r"), (0x21, "p1", 0x10, 4, "r"), (0x22, "p1", 0x20, 4, "r"),
+                   (0x23, "p1", 0x30, 4, "w"), (0x24, "?", 0x40, 4, "r")],
+                  [call(None, "p0", "p1", value=("[p1+138]", 0), at=0x25),
+                   call(None, "p0", "p1", value=("[p1+200]", 0), at=0x26)]),
+    # called with two different classes
+    "mixed": func([(0x30, "p0", 0x10, 4, "r")]),
+    "caller": func((), [call("mixed", "p0"), call("mixed", "[p0+20c8]"), call("child", "p0", "[p0+20c8]")]),
+}
+SLOTS = {"OBJGPU": {0x2e0: {"root", "caller"}}, "OBJVBIOS": {0x138: {"_nv1rm", "hal_b"}}}
 
-    def test_opacity_counts_only_unresolved_patterns(self):
-        facts = [{"kind": "objgpu_child", "offset": "0x500", "resolved": True},
-                 {"kind": "indirect_call", "slot": "0x48", "resolved": False},
-                 {"kind": "register", "address": "0x900", "resolved": False}]
-        score = nv_analysis.opacity("*(long *)(param_1 + 0x500); param_2; REG_READ(0x900); (**(code **)(param_1 + 0x48))(0);", facts)
-        self.assertEqual(score["unresolved_raw_offset_dereferences"], 0)
-        self.assertEqual(score["unresolved_indirect_calls"], 1)
-        self.assertEqual(score["unnamed_register_constants"], 1)
-        self.assertEqual(score["untyped_receivers"], 2)
+CODE = """
+int child(long param_1,long param_2,int *param_3)
 
-    def test_chip_disagreement_is_explicit(self):
-        class Split(FakeKnowledge):
-            def gpu_children(self):
-                return {"tags": {"ChipA": {"children": [{"gpu_offset": "0x700", "name": "Widget"}]},
-                                  "ChipB": {"children": [{"gpu_offset": "0x700", "name": "Other"}]}}}
-        facts, _ = nv_analysis.facts_for("*(long *)(param_1 + 0x700)", "f", Split())
-        self.assertTrue(facts[0]["chip_disagreement"])
+{
+  long lVar1;
 
-    def test_object_relative_field_fact_and_decompile_annotation(self):
-        code = """void f(long param_1) {
-  lVar1 = *(long *)(param_1 + 0x20d0);
-  x = *(uint *)(lVar1 + 0x17c);
-}"""
-        class WithFields(FakeKnowledge):
-            def gpu_children(self):
-                return {"tags": {"ChipA": {"children": [{"gpu_offset": "0x20d0", "name": "OBJDCB"}]}}}
-        knowledge = WithFields()
-        facts, _ = nv_analysis.facts_for(code, "f", knowledge)
-        field = next(f for f in facts if f.get("kind") == "object_field")
-        self.assertEqual((field["object"], field["offset"], field["fields"][0]["name"]),
-                         ("OBJDCB", "0x17c", "dcb_header_version"))
-        annotated = nv_analysis.annotate(code, "f", knowledge)
-        self.assertIn("lVar1->dcb_header_version /* dcb_header_version [D] */", annotated["decompile"])
-        self.assertGreater(annotated["opacity_before"]["unresolved_object_fields"], 0)
-        self.assertGreater(annotated["opacity"]["resolved_object_fields"], 0)
+  if (*(char *)(param_1 + 0x915) != '\\0') {
+    lVar1 = *(long *)(param_1 + 0x20c8);
+    *(uint *)(param_2 + 0x30) = *(uint *)(param_2 + 0x10);
+  }
+  (**(code **)(param_2 + 0x138))(param_1,param_2);
+  (**(code **)(param_2 + 0x200))(param_1,param_2);
+  return *(int *)(param_3 + 0x40) + *(int *)(param_2 + 0x20);
+}
+"""
 
-    def test_unique_registry_offsets_infer_untyped_parameter_receiver(self):
-        code = """void f(long param_2) {
-  a = *(char *)(param_2 + 0x44c);
-  b = *(char *)(param_2 + 0x44d);
-  c = *(char *)(param_2 + 0x452);
-  d = *(char *)(param_2 + 0x453);
-  e = *(char *)(param_2 + 0x454);
-}"""
-        facts, _ = nv_analysis.facts_for(code, "f", FakeKnowledge())
-        fields = [f for f in facts if f.get("kind") == "object_field"]
-        self.assertEqual({f["object"] for f in fields}, {"KernelFifo"})
-        self.assertEqual({f["offset"] for f in fields if f["resolved"]}, {"0x44c", "0x44d"})
-        self.assertTrue(all("[I]" in f["receiver_basis"] for f in fields))
 
-    def test_verified_call_chain_resolves_kernel_fifo_argument(self):
-        code = "x = *(char *)(param_2 + 0x44c); y = *(char *)(param_2 + 0x44d);"
-        facts, _ = nv_analysis.facts_for(code, "_nv040294rm", FakeKnowledge())
-        fields = [f for f in facts if f.get("kind") == "object_field" and f.get("resolved")]
-        self.assertEqual({f["object"] for f in fields}, {"KernelFifo"})
-        self.assertTrue(all("_nv013941rm" in f["receiver_basis"] for f in fields))
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = self.dir.name
+        os.makedirs(os.path.join(root, "vbioslab"))
+        with open(os.path.join(root, "vbioslab", "stock_fields.py"), "w") as f:
+            f.write(FIELDS)
+        self.types = index.Types(SCAN, {0x20c8: "OBJVBIOS", 0x1f70: "OBJDISP"}, SLOTS,
+                                 {("root", "p0"): ("OBJGPU", "GPU HAL binding"),
+                                  ("caller", "p0"): ("OBJGPU", "GPU HAL binding")})
+        self.path = os.path.join(root, "index.sqlite")
+        slots = {"OBJGPU": {0x2e0: {"GM107": "root", "GV100": "root"}},
+                 "OBJVBIOS": {0x138: {"GM107": "_nv1rm", "GV100": "hal_b"}}}
+        names = {"child": [(0x20c8, "OBJVBIOS", "GM107,GV100"), (0x1f70, "OBJDISP", "GM107,GV100")], "regref": [],
+                 "regname": [], "control": [(0x20800123, "handler", "CMD_A", "ctrl:Subdevice"), (0x102, "handler_b", "CMD_B", "ctrl:Rm")],
+                 "status": []}
+        index.write(self.path, SCAN, self.types, slots, {"OBJGPU": "verified", "OBJVBIOS": "inferred"}, names, 0,
+                    {"schema": index.SCHEMA, "vbios_lab": os.path.basename(root)})
+        sys.modules.pop("stock_fields", None)
+        self.knowledge = nv_analysis.Knowledge(root, self.path)
+        self.addCleanup(self._forget, os.path.join(root, "vbioslab"))
 
-    def test_typed_field_names_count_as_resolved_registry_facts(self):
-        code = """void f(KernelGmmu *pKVar2) {
-  if (pKVar2->bHugePageSupported != 0) return;
-}"""
-        facts, _ = nv_analysis.facts_for(code, "f", FakeKnowledge())
-        field = next(f for f in facts if f.get("kind") == "object_field")
-        self.assertEqual((field["object"], field["offset"], field["resolved"]),
-                         ("KernelGmmu", "0x6728", True))
+    def _forget(self, path):
+        self.knowledge.db.close()
+        sys.modules.pop("stock_fields", None)
+        sys.path[:] = [p for p in sys.path if os.path.realpath(p) != os.path.realpath(path)]
 
-    def test_alias_reassignment_by_pointer_arithmetic_is_not_annotated(self):
-        class DcbKnowledge(FakeKnowledge):
-            def gpu_children(self):
-                return {"tags": {"ChipA": {"children": [{"gpu_offset": "0x20d0", "name": "OBJDCB"}]}}}
-            def stock_fields(self, object_name, offset):
-                if object_name is None and offset == "0x17c":
-                    return {"fields": [{"object": "OBJDCB"}]}
-                return super().stock_fields(object_name, offset)
-        code = """void f(long param_1) {
-  lVar1 = *(long *)(param_1 + 0x20d0);
-  lVar1 = lVar1 + 0x10;
-  x = *(uint *)(lVar1 + 0x17c);
-}"""
-        facts, _ = nv_analysis.facts_for(code, "f", DcbKnowledge())
-        self.assertFalse(any(f.get("kind") == "object_field" and f.get("resolved") for f in facts))
 
-    def test_multiple_alias_definitions_are_not_annotated(self):
-        class DcbKnowledge(FakeKnowledge):
-            def gpu_children(self):
-                return {"tags": {"ChipA": {"children": [
-                    {"gpu_offset": "0x20d0", "name": "OBJDCB"},
-                    {"gpu_offset": "0x20c8", "name": "OBJVBIOS"}]}}}
-        code = """void f(long param_1) {
-  if (c) lVar1 = *(long *)(param_1 + 0x20d0); else lVar1 = *(long *)(param_1 + 0x20c8);
-  x = *(uint *)(lVar1 + 0x17c);
-}"""
-        facts, _ = nv_analysis.facts_for(code, "f", DcbKnowledge())
-        self.assertFalse(any(f.get("kind") == "object_field" and f.get("resolved") for f in facts))
+class ReceiverTypes(Base):
+    def test_class_reaches_the_callee_but_a_leftover_register_does_not(self):
+        self.assertEqual(self.types.type[("child", "p0")], "OBJGPU")
+        self.assertEqual(self.types.type[("child", "p1")], "OBJVBIOS")
+        self.assertNotIn(("child", "p2"), self.types.type)      # child never dereferences it
 
-    def test_malformed_and_unnamed_records_are_reported_as_skipped(self):
-        class Malformed(FakeKnowledge):
-            def gpu_children(self):
-                return {"tags": {"ChipA": {"children": [
-                    {"gpu_offset": "0x500", "name": None},
-                    {"gpu_offset": "broken", "name": "Bad"},
-                    {"gpu_offset": "0x20d0", "name": "OBJDCB"}]}}}
-            def stock_fields(self, object_name, offset):
-                if object_name == "OBJDCB" and offset == "0x17c":
-                    return {"fields": [None, {"name": None}, {"name": "dcb_header_version"}]}
-                return super().stock_fields(object_name, offset)
-        result = nv_analysis.annotate(
-            "x = *(long *)(param_1 + 0x20d0); y = *(uint *)(x + 0x17c);", "f", Malformed())
-        self.assertEqual(len(result["skipped"]), 4)
-        self.assertIn("dcb_header_version", result["decompile"])
+    def test_a_caller_of_unknown_class_leaves_a_candidate(self):
+        scan = dict(SCAN, other=func((), [call("child", "p0", "[p3+8]")]),
+                    root=func([(0x10, "p0", 0x20c8, 8, "r")], [call("child", "p0", "[p0+20c8]", at=0x14)]))
+        types = index.Types(scan, {0x20c8: "OBJVBIOS"}, {}, {("root", "p0"): ("OBJGPU", "GPU HAL binding")})
+        self.assertEqual(types.type[("child", "p1")], "OBJVBIOS")
+        self.assertNotIn(("child", "p1"), types.sure)
+        self.assertIn(("child", "p1"), self.types.sure)
 
-    def test_annotation_returns_structured_comment_list(self):
-        result = nv_analysis.annotate("*(long *)(param_1 + 0x500);", "f", FakeKnowledge())
-        self.assertTrue(result["comments"])
-        self.assertTrue(result["decompile"].endswith("\n".join(result["comments"])))
+    def test_one_known_use_does_not_type_an_allocator(self):
+        scan = dict(SCAN, alloc=func(), user=func((), [call("child", "p0", "R:alloc")]))
+        types = index.Types(scan, {0x20c8: "OBJVBIOS"}, {}, {("root", "p0"): ("OBJGPU", "GPU HAL binding")})
+        self.assertNotIn(("alloc", "ret"), types.type)
 
-    def test_plate_comment_merge_preserves_text_and_is_idempotent(self):
+    def test_two_classes_for_one_parameter_give_no_class(self):
+        self.assertNotIn(("mixed", "p0"), self.types.type)
+        self.assertEqual(self.types.conflicts[("mixed", "p0")], {"OBJGPU": 1, "OBJVBIOS": 1})
+
+
+class Annotation(Base):
+    def f(self, code=CODE, name="child"):
+        return nv_analysis.Function(code, name, self.knowledge)
+
+    def test_names_are_added_and_the_raw_text_is_recoverable(self):
+        text = self.f().annotated()
+        self.assertEqual(nv_analysis.strip(text), CODE)
+        self.assertIn("(param_1 + 0x20c8 /*@OBJVBIOS*/)", text)
+        self.assertIn("(param_2 + 0x10 /*@header_version*/)", text)
+        self.assertIn("param_1 + 0x915 /*@IS_CONNECTED?*/", text)          # evidence tag I
+        self.assertIn("0x138 /*@OBJVBIOS: GM107 _nv1rm?, GV100 hal_b?*/", text)   # unverified binder form
+
+    def test_counts_and_conflicts_are_explicit(self):
+        f = self.f()
+        count, _state = f.counts()
+        self.assertEqual(dict(count["offsets"]), {"named": 2, "candidate": 2, "unnamed": 1, "unknown": 1})
+        self.assertEqual(dict(count["calls"]), {"candidate": 1, "unnamed": 1})
+        footer = f.footer()
+        self.assertIn("CONFLICT OBJVBIOS+0x20: sources name it name_a and name_b", footer)
+        self.assertIn("no field name: OBJVBIOS +0x30", footer)
+        self.assertIn("+0x200", footer)
+
+    def test_unknown_receiver_is_never_named(self):
+        for code, name in ((CODE, "not_in_the_index"), (CODE.replace("long param_2", "long param_9"), "mixed")):
+            text = self.f(code, name).annotated()
+            self.assertNotIn("/*@", text)
+        self.assertIn("conflicting votes", self.f(CODE, "mixed").detail("param_1"))
+
+    def test_pointer_arithmetic_uses_the_element_size(self):
+        site = next(s for s in self.f().sites if s.var == "param_3")
+        self.assertEqual(site.off, 0x100)
+
+    def test_a_small_constant_is_not_a_control_id(self):
+        text = self.f(CODE.replace("return *", "f(0x20800123,0x102,x & 0x20800123);\n  return *")).annotated()
+        self.assertIn("f(0x20800123 /*@CMD_A, handler handler*/,0x102,x & 0x20800123)", text)
+
+    def test_a_reassigned_parameter_loses_its_class(self):
+        code = CODE.replace("  if (*(char", "  param_2 = lVar1 + 8;\n  if (*(char").replace("0x10)", "0x40)")
+        site = next(s for s in self.f(code).sites if s.off == 0x40)
+        self.assertIsNone(site.cls)
+
+    def test_names_from_the_database_are_not_repeated(self):
+        code = "\nvoid child(OBJGPU *pGpu)\n\n{\n  pGpu->pVBIOS->field_0x10 = pGpu->field_0x30;\n  (*(code *)v->hal_a)(v);\n}\n"
+        code = code.replace("{\n", "{\n  OBJVBIOS *v;\n").replace("hal_a", "_nv1rm")
+        f = self.f(code)
+        # the typed text hides the offsets of named members, so those are given back
+        self.assertIn("pGpu->pVBIOS /*@+0x20c8*/->field_0x10 /*@header_version*/ = pGpu->field_0x30;", f.annotated())
+        self.assertIn("v->_nv1rm /*@+0x138 GM107 _nv1rm?, GV100 hal_b?*/)(v)", f.annotated())
+        self.assertEqual(nv_analysis.strip(f.annotated()), code)
+        self.assertEqual(dict(f.counts()[0]["offsets"]), {"named": 2, "unnamed": 1})
+
+    def test_evidence_on_request(self):
+        text = nv_analysis.render(CODE, "child", self.knowledge, detail="0x30")
+        self.assertIn("0x23 write 4 bytes, object p1 = OBJVBIOS", text)
+        self.assertIn("written in 1 functions on an established OBJVBIOS: child", text)
+        self.assertIn("root passes [p0+20c8] at 0x14", nv_analysis.render(CODE, "child", self.knowledge, detail="param_2"))
+
+    def test_partial_output_says_so(self):
+        self.assertRegex(nv_analysis.render(CODE, "child", self.knowledge, lines="0x138"), r"shown: \d+ of \d+ lines")
+        big = CODE.replace("  long lVar1;\n", "  long lVar1;\n" + "  /* filler */\n" * 5000)
+        self.assertIn("TRUNCATED: lines 1-", nv_analysis.render(big, "child", self.knowledge))
+
+    def test_missing_knowledge_is_named(self):
+        for lab, path, reason in (("", self.path, "disabled"), ("/nonexistent", self.path, "not a vbios-lab checkout"),
+                                  (self.dir.name, "/nonexistent", "no receiver index")):
+            with self.assertRaisesRegex(RuntimeError, reason):
+                nv_analysis.Knowledge(lab, path)
+
+
+class Disassembly(Base):
+    def test_compact_lines_name_calls_and_fields(self):
+        rows = [{"address": "00000021", "mnemonic": "MOV", "operands": "EAX, dword ptr [RSI + 0x10]", "match": True},
+                {"address": "00000025", "mnemonic": "CALL", "operands": "0x99", "target": "__x86_indirect_thunk_rax",
+                 "via": "qword ptr [RSI + 0x138] @00000022"}]
+        text = nv_analysis.render_instructions(rows, self.knowledge).split("\n")
+        self.assertEqual(text[0], "> 00000021 MOV EAX, dword ptr [RSI + 0x10] ; OBJVBIOS+0x10 header_version")
+        self.assertIn("<- qword ptr [RSI + 0x138]", text[1])
+        self.assertIn("OBJVBIOS slot 0x138: GM107 _nv1rm?, GV100 hal_b?", text[1])
+
+
+class PlateComment(unittest.TestCase):
+    def test_merge_preserves_text_and_is_idempotent(self):
         original = "Prior analyst notes"
         first = nv_analysis.merge_plate_comment(original, "generated one")
         second = nv_analysis.merge_plate_comment(first, "generated two")
@@ -203,21 +201,32 @@ class NvAnalysisTests(unittest.TestCase):
         self.assertNotIn("generated one", second)
         self.assertEqual(nv_analysis.merge_plate_comment(original, "replacement", True), "replacement")
 
-    def test_rm_control_requires_exact_control_id_candidate(self):
-        class ControlKnowledge(FakeKnowledge):
-            def control(self, value):
-                return {"controls": [{"id": value, "handler": "known"}]} if value == "0x801234" else {"controls": []}
-        facts, _ = nv_analysis.facts_for("x = 0x00801234; y = 0x00800000; z = 0x00801234abcd;", "f", ControlKnowledge())
-        controls = [fact for fact in facts if fact["kind"] == "rm_control"]
-        self.assertEqual([fact["id"] for fact in controls], ["0x801234"])
 
-    def test_register_disagreement_is_rendered_per_chip(self):
-        class SplitRegister(FakeKnowledge):
-            def registers(self, addresses):
-                return {str(a): {"ChipA": {"name": "REG_A"}, "ChipB": {"name": "REG_B"}} for a in addresses}
-        result = nv_analysis.annotate("REG_READ(0x00000900);", "f", SplitRegister())
-        self.assertTrue(any("ChipA:REG_A" in comment and "ChipB:REG_B" in comment
-                            for comment in result["comments"]))
+try:
+    import capstone  # noqa: F401
+except ImportError:
+    capstone = None
+
+
+@unittest.skipUnless(capstone, "capstone is not installed")
+class Scan(unittest.TestCase):
+    def scan(self, code, relocs=None):
+        from nv_receiver_scan import Scanner
+        return Scanner().scan(bytes.fromhex(code.replace(" ", "")), 0, relocs or {})
+
+    def test_child_load_through_a_saved_register_and_a_thunk_call(self):
+        # push rbx; mov rbx,rdi; mov rsi,[rdi+0x20c8]; mov rax,[rsi+0x138]; mov rdi,rbx; call thunk; pop rbx; ret
+        out = self.scan("53 4889fb 488bb7c8200000 488b8638010000 4889df e800000000 5b c3",
+                        {0x16: "__x86_indirect_thunk_rax"})
+        self.assertIn((4, "p0", 0x20c8, 8, "r"), out["mem"])
+        addr, symbol, value, args = out["calls"][0]
+        self.assertEqual((addr, symbol, value, args[:2]),
+                         (0x15, None, ("[[p0+20c8]+138]", 0), [("p0", 0), ("[p0+20c8]", 0)]))
+
+    def test_paths_that_disagree_make_the_value_unknown(self):
+        # test edx,edx; je +3; mov rdi,rsi; mov eax,[rdi+0x10]; ret
+        out = self.scan("85d2 7403 4889f7 8b4710 c3")
+        self.assertEqual(out["mem"], [(7, "?", 0x10, 4, "r")])
 
 
 if __name__ == "__main__":

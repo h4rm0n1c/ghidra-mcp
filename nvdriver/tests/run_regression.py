@@ -216,6 +216,22 @@ def run(args):
               any(l[1] == "call_method" and l[2] == "indirect_call" and "__x86_indirect_thunk" in l[-1]
                   for l in lines), out.get("output", "")[:500])
 
+        # Targeted disassembly: matches with context, what sits behind the thunk, and the count left out.
+        call_method = function_address(srv, "call_method")
+        r = srv.get("search_function_disassembly", address=call_method, operand_pattern="0x470", context=1)
+        rows = r.get("instructions", [])
+        check("search_function_disassembly returns matches, context and counts",
+              r.get("total_matched", 0) >= 1 and any(i.get("match") and "0x470" in i["operands"] for i in rows)
+              and len(rows) < r.get("total_scanned", 0), json.dumps(r)[:500])
+        r = srv.get("search_function_disassembly", address=call_method, operand_pattern="indirect_thunk", context=0)
+        rows = r.get("instructions", [])
+        check("search_function_disassembly matches call target names and shows the slot behind the thunk",
+              len(rows) == 1 and "0x470" in rows[0].get("via", ""), json.dumps(r)[:500])
+        at = rows[0]["address"] if rows else "0"
+        r = srv.get("disassemble_range", address=at, count=1)
+        check("disassemble_range returns the range only",
+              [i["address"] for i in r.get("instructions", [])] == [at], json.dumps(r)[:300])
+
         # MCP bridge over Streamable HTTP.
         bridge = subprocess.Popen([args.python, os.path.join(VARIANT, "serve_mcp.py"),
                                    "--ghidra-server", f"http://127.0.0.1:{args.port}/",
@@ -310,20 +326,21 @@ def check_mcp(args):
                         tools = await session.list_tools()
                         names = {t.name for t in tools.tools}
                         result = await session.call_tool("list_functions", {"offset": 0, "limit": 5})
-                        nv_result = await session.call_tool("nv_decompile", {"name": "synthetic_function"})
+                        nv_result = await session.call_tool("nv_decompile", {"name": "call_method"})
                         return names, result, nv_result
             except Exception:
                 await asyncio.sleep(2)
         return None, None, None
 
     names, result, nv_result = asyncio.run(go())
-    nv_tools = {"nv_decompile", "nv_opacity", "nv_apply"}
+    nv_tools = {"nv_decompile", "nv_opacity", "nv_apply", "search_function_disassembly", "disassemble_range"}
     check("MCP bridge lists tools", bool(names) and "run_script" in names and "resolve_call_site_context" in names and nv_tools <= names,
           str(sorted(names or []))[:300])
     text = "".join(getattr(c, "text", "") for c in (result.content if result else []))
     check("MCP bridge read-only tool call", "impl" in text or "bind" in text, text[:300])
     nv_text = "".join(getattr(c, "text", "") for c in (nv_result.content if nv_result else []))
-    check("NVIDIA analysis is disabled without vbios-lab config", "disabled" in nv_text, nv_text[:300])
+    check("without vbios-lab, nv_decompile gives the plain decompile and the reason",
+          "disabled" in nv_text and "call_method" in nv_text, nv_text[:300])
 
 
 if __name__ == "__main__":

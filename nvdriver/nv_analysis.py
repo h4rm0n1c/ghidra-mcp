@@ -1,21 +1,48 @@
-"""Opt-in NVIDIA annotations backed by a configured vbios-lab checkout."""
+"""NVIDIA names for stock-driver decompiles and disassembly.
+
+Two sources: the receiver index built by nv_receiver_index.py (classes of arguments and accesses, HAL slots, register,
+control and status names) and the field registry of the configured vbios-lab checkout, read at run time.
+
+Every annotation is a comment that starts with "/*@", so strip(annotated) is the raw decompile and no original
+offset or constant is ever replaced. "?" after a name means inferred: check it before citing it.
+"""
+import collections
 import importlib
 import json
 import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
 
-CHILD_DEREF = re.compile(r"\*\s*\(\s*(?:u?long|u?int|u?short|u?char|byte|undefined\d+|void\s*\*)\s*\*?\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
-FIELD_DEREF = CHILD_DEREF
-INDIRECT_CALL = re.compile(r"\(\*\*?\s*\(\s*code\s*\*\*\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)\s*\)\s*\(")
-HEX = re.compile(r"(?<![\w])0x[0-9a-fA-F]{3,}(?![\w])")
+GPU = "OBJGPU"
+MAX_CHARS = 40000
+NOTE = re.compile(r" ?/\*@[^*]*\*/")
+FRAME = re.compile(r"^(unaff_|in_|register0x|auStack|local_|Stack)")
+SIZES = {"char": 1, "byte": 1, "uchar": 1, "undefined1": 1, "undefined": 1, "bool": 1, "void": 1, "short": 2, "ushort": 2,
+         "undefined2": 2, "int": 4, "uint": 4, "undefined4": 4, "long": 8, "ulong": 8, "undefined8": 8, "code": 8}
+PLUS = re.compile(r"\s\+\s*(0x[0-9a-fA-F]+|\d+)\)")
+CAST = re.compile(r"(\*+)\((\w+) (\*+)\)$")
+SUBSCRIPT = re.compile(r"\b(\w+)\[(0x[0-9a-fA-F]+|\d+)\]")
+DAT_OFFSET = re.compile(r"\(&DAT_0000([0-9a-fA-F]{4}) \+ (\w+)\)")
+DECLARATION = re.compile(r"^\s+(\w+) (\**)(\w+);", re.M)
+PARAMETER = re.compile(r"(\w+) (\**)(\w+)(?=[,)])")
+MEMBER = re.compile(r"\b(\w+)->(?=(\w+))")                     # member of a struct typed in the database
+UNNAMED = re.compile(r"(field|hal)_0x([0-9a-fA-F]+)$")
+CONSTANT = re.compile(r"(?<!\w)0x([0-9a-fA-F]+)(?!\w)")
+LOG_HELPERS = {"_nv047867rm", "_nv047868rm", "_nv047869rm"}
 
-# Caller-to-helper receiver propagation verified in stock disassembly and
-# decompilation. The caller passes the result of _nv030608rm as arg2;
-# that helper returns gpu+0x22d0, the stock KernelFifo child.
-FUNCTION_RECEIVERS = {
-    "_nv040294rm": {"param_2": "KernelFifo"},
+# Roles of helpers that most functions call, read in the decompile of the 580.178.04 object ("?" = from its callers'
+# string arguments only). The log helper's second argument is source line << 16: the assert helper that follows it takes
+# the same line as a plain number.
+ROLES = {
+    "_nv049786rm": "registry DWORD read? (gpu, key, &out)",
+    "_nv049785rm": "registry data read? (gpu, key, buffer, &size)",
+    "_nv047867rm": "log? (source id, line << 16, ...)",
+    "_nv047868rm": "log? (source id, line << 16, ...)",
+    "_nv047869rm": "log (source id, line << 16, ...)",
+    "_nv053907rm": "register read (gpu+0x4120, , , address)",
+    "_nv053912rm": "register write (gpu+0x4120, , , address, value)",
 }
 
 PLATE_START = "<!-- nvdriver-analysis:start -->"
@@ -34,411 +61,6 @@ def merge_plate_comment(previous, generated, replace_existing=False):
         return prefix + section + suffix
     return previous.rstrip() + ("\n\n" if previous.strip() else "") + section
 
-class VbiosKnowledge:
-    def __init__(self, root=""):
-        if not root:
-            raise RuntimeError("NVIDIA analysis is disabled; set GHIDRA_MCP_VBIOS_LAB_DIR")
-        self.root = Path(root).expanduser().resolve()
-        if not (self.root / "vbioslab").is_dir():
-            raise RuntimeError(f"not a vbios-lab checkout: {self.root}")
-        path = str(self.root / "vbioslab")
-        if path not in sys.path:
-            sys.path.append(path)
-        self.server = importlib.import_module("mcp_server")
-        self.nvoc = importlib.import_module("tools_nvoc")
-        self.calls = importlib.import_module("tools_callsites")
-        self._children = None
-        self._register_cache = {}
-
-    def gpu_children(self):
-        if self._children is None:
-            self._children = self.nvoc.stock_gpu_children(tags=None)
-        return self._children
-
-    def callsites(self, caller):
-        return self.calls.t_stock_callsites(caller=caller)
-
-    def hal_slot(self, object_name, slot):
-        return self.server.t_stock_hal(object=object_name, slot=slot, compact=True)
-
-    def registers(self, addresses):
-        missing = [str(a) for a in addresses if str(a) not in self._register_cache]
-        if missing:
-            children = _data(self.gpu_children())
-            for tag in children.get("tags", {}):
-                result = _data(self.server.t_register(addresses=missing, chip=tag,
-                                                       sources=["name", "nvdriver"], format="json"))
-                for row in result.get("registers", []):
-                    self._register_cache.setdefault(str(row.get("address")), {})[tag] = {
-                        "name": row.get("name"), "block": row.get("block"),
-                        "nvidia_names": row.get("nvidia_names", []),
-                        "stock_static": {"readers": row.get("stock_static", {}).get("readers", []),
-                                         "writers": row.get("stock_static", {}).get("writers", [])}}
-        return {str(a): self._register_cache.get(str(a), {}) for a in addresses}
-
-    def register_refs(self, caller):
-        # vbios-lab's stock_register_refs index is the authoritative helper set;
-        # filter its constant-argument records to this exact caller.
-        return [row for row in self.calls._index().get("register_refs", [])
-                if row.get("caller", "").casefold() == caller.casefold()
-                and row.get("address") is not None and row.get("status") == "constant"]
-
-    def objvbios(self, offset):
-        return self.server.t_objvbios(query=offset)
-
-    def stock_fields(self, object_name, offset):
-        return self.server.t_stock_fields(object=object_name, offset=offset)
-
-    def control(self, value):
-        return self.server.t_stock_control(query=value)
-
-def _data(result):
-    if isinstance(result, dict):
-        return result
-    if isinstance(result, str):
-        try:
-            parsed = json.loads(result)
-            return parsed if isinstance(parsed, dict) else {"value": parsed}
-        except (ValueError, TypeError):
-            return {"value": result}
-    return {"value": result}
-
-def _resolved(result, collection=None):
-    if not isinstance(result, dict) or result.get("error"):
-        return False
-    if collection is not None:
-        return bool(result.get(collection))
-    return bool(result.get("name") or result.get("nvidia_names") or result.get("nvdriver_semantic") or result.get("stock_static", {}).get("references"))
-
-def facts_for(text, function, knowledge):
-    facts, annotations = [], []
-    gpu_matches = [m for m in CHILD_DEREF.finditer(text) if m.group(1) == "param_1"]
-    offsets = sorted({int(m.group(2), 0) for m in gpu_matches})
-    children_by_offset, skipped = {}, []
-    if offsets:
-        try:
-            children = _data(knowledge.gpu_children())
-            tags = children.get("tags", {})
-            by_offset = {}
-            for tag, data in tags.items():
-                for child in (data.get("children", []) if isinstance(data, dict) else []):
-                    if not isinstance(child, dict):
-                        skipped.append({"source": "stock_gpu_children", "chip": tag,
-                                        "reason": "malformed child record", "record": child})
-                        continue
-                    name = child.get("name")
-                    offset = child.get("gpu_offset")
-                    try:
-                        if not name or offset is None:
-                            skipped.append({"source": "stock_gpu_children", "chip": tag,
-                                            "reason": "missing child name or GPU offset", "record": child})
-                            continue
-                        parsed_offset = int(offset, 0) if isinstance(offset, str) else int(offset)
-                        by_offset.setdefault(parsed_offset, {})[tag] = name
-                    except (TypeError, ValueError):
-                        skipped.append({"source": "stock_gpu_children", "chip": tag,
-                                        "reason": "invalid GPU offset", "record": child})
-            children_by_offset = by_offset
-            annotations.append({"kind": "gpu_children", "offsets": [hex(o) for o in offsets],
-                                "matches": {hex(o): by_offset.get(o, {}) for o in offsets},
-                                "tags": sorted(tags), "provenance": "stock_gpu_children"})
-            facts.extend({"kind": "objgpu_child", "offset": hex(offset),
-                          "classes_by_chip": by_offset.get(offset, {}),
-                          "resolved": bool(by_offset.get(offset)),
-                          "chip_disagreement": len(set(by_offset.get(offset, {}).values())) > 1,
-                          "receiver_basis": "param_1 treated as OBJGPU by first-argument heuristic [I]",
-                          "provenance": "stock_gpu_children [D]"} for offset in offsets)
-        except Exception as exc:
-            annotations.append({"kind": "gpu_children", "error": str(exc), "provenance": "stock_gpu_children"})
-            facts.extend({"kind": "objgpu_child", "offset": hex(offset), "resolved": False,
-                          "reason": str(exc), "provenance": "stock_gpu_children"} for offset in offsets)
-    # Follow direct local aliases of a child pointer. This is intentionally
-    # shallow and records the first-parameter assumption in each field fact.
-    aliases, vbios_field_set, field_accesses = dict(FUNCTION_RECEIVERS.get(function, {})), set(), {}
-    unknown_accesses = {}
-    verified_receiver_bases = set(aliases)
-    assignment = re.compile(r"\b(\w+)\s*=\s*\*\s*\(\s*(?:u?long|u?int|void\s*\*)\s*\*?\s*\)\s*\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)")
-    writes = {}
-    write_re = re.compile(r"(?<![=!<>])\b(\w+)\s*(?:\+=|-=|\*=|/=|%=|\|=|&=|\^=|=(?!=)|\+\+|--)" )
-    for line in text.splitlines():
-        for match in write_re.finditer(line):
-            writes[match.group(1)] = writes.get(match.group(1), 0) + 1
-    # A textual decompile does not retain SSA use-def links. Only accept a
-    # local alias when it has one definition in the entire function and that
-    # definition is a direct child load; all other writes invalidate it.
-    for line_index, line in enumerate(text.splitlines()):
-        direct = assignment.search(line)
-        for match in write_re.finditer(line):
-            dest = match.group(1)
-            aliases.pop(dest, None)
-            if direct and direct.group(1) == dest and writes.get(dest) == 1:
-                _, base, displacement = direct.groups()
-                if base == "param_1":
-                    names = {n for n in children_by_offset.get(int(displacement, 0), {}).values() if n}
-                    aliases[dest] = next(iter(names)) if len(names) == 1 else None
-        for access in FIELD_DEREF.finditer(line):
-            base, displacement = access.groups()
-            object_name = "OBJGPU" if base == "param_1" else aliases.get(base)
-            if object_name:
-                key = (object_name, int(displacement, 0))
-                field_accesses.setdefault(key, set()).add((line_index, base))
-                if object_name == "OBJVBIOS":
-                    vbios_field_set.add(key[1])
-            elif base != "param_1":
-                unknown_accesses.setdefault(base, {}).setdefault(int(displacement, 0), set()).add((line_index, base))
-    # Infer an otherwise untyped argument only when multiple recorded offsets
-    # intersect on exactly one NVOC class. The receiver conclusion remains [I].
-    inferred_receivers = set()
-    for base, by_offset in unknown_accesses.items():
-        # A written local can be a transformed, branch-merged, or reused value;
-        # offset uniqueness alone cannot recover its current receiver.
-        if base in writes:
-            continue
-        candidates = None
-        for offset in sorted(by_offset):
-            try:
-                result = _data(knowledge.stock_fields(None, hex(offset)))
-                classes = {row.get("object") for row in result.get("fields", []) if isinstance(row, dict)
-                           if row.get("object") and row.get("source") != "objvbios_map"}
-            except Exception:
-                classes = set()
-            if not classes:
-                continue
-            candidates = classes if candidates is None else candidates & classes
-        if candidates and len(candidates) == 1:
-            object_name = next(iter(candidates))
-            inferred_receivers.add(base)
-            for offset, sites in by_offset.items():
-                field_accesses.setdefault((object_name, offset), set()).update(sites)
-    vbios_fields = sorted(vbios_field_set)
-    for offset in vbios_fields:
-        try:
-            result = _data(knowledge.objvbios(hex(offset)))
-            rows = result.get("rows", [])
-            facts.append({"kind": "objvbios_field", "offset": hex(offset), "fields": rows,
-                          "resolved": bool(rows), "receiver_class": "OBJVBIOS",
-                          "receiver_basis": "local alias from first parameter plus stock_gpu_children offset [I/D]",
-                          "provenance": "vbios_objvbios"})
-            annotations.append({"kind": "objvbios_field", "offset": hex(offset), "fields": rows,
-                                "provenance": "vbios_objvbios"})
-        except Exception as exc:
-            facts.append({"kind": "objvbios_field", "offset": hex(offset), "resolved": False,
-                          "error": str(exc), "provenance": "vbios_objvbios"})
-    # Resolve object-relative fields only when the decompile's receiver is an
-    # OBJGPU parameter (the existing tagged heuristic) or a direct GPU-child
-    # alias whose class came from stock_gpu_children.
-    for (object_name, offset), sites in sorted(field_accesses.items()):
-        bases = {base for _, base in sites}
-        try:
-            result = _data(knowledge.stock_fields(object_name, hex(offset)))
-            rows = result.get("fields", [])
-            rows = rows if isinstance(rows, list) else []
-            for row in rows:
-                if not isinstance(row, dict) or not row.get("name"):
-                    skipped.append({"source": "stock_fields", "object": object_name, "offset": hex(offset),
-                                    "reason": "malformed or unnamed field record", "record": row})
-            rows = [row for row in rows if isinstance(row, dict) and row.get("name")]
-            fact = {"kind": "object_field", "object": object_name, "offset": hex(offset),
-                    "fields": rows, "resolved": bool(rows),
-                    "receiver_bases": sorted(bases),
-                    "receiver_basis": ("param_1 treated as OBJGPU [I]" if "param_1" in bases
-                                       else "stock caller _nv013941rm passes _nv030608rm(gpu), which returns gpu+0x22d0 [D]" if bases & verified_receiver_bases
-                                       else "unique class intersection across registry offsets [I]" if bases & inferred_receivers
-                                       else "direct alias from stock_gpu_children [D]"),
-                    "access_sites": [{"line": line_index, "base": base} for line_index, base in sorted(sites)],
-                    "provenance": "stock_fields"}
-            facts.append(fact)
-            annotations.append({"kind": "object_field", "object": object_name, "offset": hex(offset),
-                                "fields": rows, "receiver_bases": sorted(bases),
-                                "provenance": "stock_fields"})
-        except Exception as exc:
-            facts.append({"kind": "object_field", "object": object_name, "offset": hex(offset),
-                          "resolved": False, "error": str(exc), "provenance": "stock_fields"})
-    # Typed pointer fields in existing Ghidra types are also receiver-resolved.
-    typed_classes = {}
-    for line in text.splitlines():
-        for match in re.finditer(r"\b(OBJGPU|OBJVBIOS|OBJDCB|KernelFifo|KernelGmmu|OBJINFOROM)\s*\*\s*(\w+)\b", line):
-            typed_classes[match.group(2)] = match.group(1)
-    existing_fields = {(fact.get("object"), fact.get("offset")) for fact in facts if fact.get("kind") == "object_field"}
-    for line in text.splitlines():
-        for match in re.finditer(r"\b(\w+)\s*->\s*(\w+)\b", line):
-            base, field_name = match.groups()
-            object_name = typed_classes.get(base)
-            if not object_name:
-                continue
-            try:
-                result = _data(knowledge.stock_fields(object_name, None))
-                type_rows = result.get("fields", [])
-                for row in type_rows if isinstance(type_rows, list) else []:
-                    if not isinstance(row, dict) or not row.get("name") or row.get("offset") is None:
-                        skipped.append({"source": "stock_fields", "object": object_name,
-                                        "reason": "malformed typed field record", "record": row})
-                        continue
-                    if row.get("name") == field_name:
-                        key = (object_name, row["offset"])
-                        if key not in existing_fields:
-                            facts.append({"kind": "object_field", "object": object_name, "offset": row["offset"],
-                                          "fields": [row], "resolved": True,
-                                          "receiver_basis": "typed Ghidra receiver [D]", "access_sites": [],
-                                          "provenance": "stock_fields"})
-                            existing_fields.add(key)
-            except Exception:
-                continue
-    slots = sorted({int(m.group(2), 0) for m in INDIRECT_CALL.finditer(text)})
-    if slots:
-        try:
-            sites = _data(knowledge.callsites(function))
-            annotations.append({"kind": "callsites", "slots": [hex(s) for s in slots], "knowledge": sites, "provenance": "stock_callsites/stock_hal"})
-            rows = sites.get("callsites", sites.get("sites", [])) if isinstance(sites, dict) else []
-            for slot in slots:
-                matches = [r for r in rows if int(str(r.get("displacement", "0")), 0) == slot]
-                bindings = []
-                for row in matches:
-                    bindings.extend(row.get("bindings", []) if isinstance(row.get("bindings"), list) else [])
-                    slot_bindings = row.get("slot_bindings", {})
-                    if isinstance(slot_bindings, dict):
-                        bindings.extend({"chip": chip, "function": fn} for chip, fn in slot_bindings.items())
-                    receiver = row.get("receiver", {})
-                    receiver_class = receiver.get("class") if isinstance(receiver, dict) else None
-                    if receiver_class:
-                        try:
-                            hal = _data(knowledge.hal_slot(receiver_class, hex(slot)))
-                            bindings.extend({"chip": chip, "function": fn} for chip, fn in hal.get("tags", {}).items()
-                                            if fn)
-                        except Exception as exc:
-                            annotations.append({"kind": "hal_slot", "class": receiver_class,
-                                                "slot": hex(slot), "error": str(exc),
-                                                "provenance": "stock_hal"})
-                targets = {str(binding.get("function")) for binding in bindings if binding.get("function")}
-                facts.append({"kind": "indirect_call", "slot": hex(slot), "matches": matches,
-                              "bindings": bindings, "resolved": bool(targets),
-                              "chip_disagreement": len(targets) > 1,
-                              "provenance": "stock_callsites/stock_hal"})
-        except Exception as exc:
-            annotations.append({"kind": "callsites", "error": str(exc), "provenance": "stock_callsites/stock_hal"})
-            facts.extend({"kind": "indirect_call", "slot": hex(s), "matches": [], "resolved": False, "provenance": "stock_callsites/stock_hal"} for s in slots)
-    try:
-        refs = knowledge.register_refs(function)
-    except Exception as exc:
-        refs = []
-        annotations.append({"kind": "register_refs", "error": str(exc), "provenance": "stock_register_refs"})
-    refs_by_address = {}
-    for ref in refs:
-        refs_by_address.setdefault(int(ref["address"]), []).append(ref)
-    try:
-        register_data = knowledge.registers([hex(address) for address in sorted(refs_by_address)]) if refs_by_address else {}
-    except Exception as exc:
-        register_data = {}
-        annotations.append({"kind": "register", "error": str(exc), "provenance": "nv_register"})
-    for address, rows in sorted(refs_by_address.items()):
-        literal = hex(address)
-        per_chip = register_data.get(literal, {})
-        helpers = sorted({r.get("helper") for r in rows if r.get("helper")})
-        names = {chip: data.get("name") for chip, data in per_chip.items() if isinstance(data, dict) and data.get("name")}
-        resolved_names = set(names.values())
-        name = next(iter(resolved_names)) if len(resolved_names) == 1 else ("chip-dependent" if resolved_names else None)
-        annotations.append({"kind": "register", "address": literal, "names_by_chip": names,
-                            "helpers": helpers, "provenance": "stock_register_refs/nv_register"})
-        facts.append({"kind": "register", "address": literal, "name": name, "names_by_chip": names,
-                      "helpers": helpers, "resolved": bool(names),
-                      "chip_disagreement": len(resolved_names) > 1,
-                      "provenance": "stock_register_refs/nv_register"})
-    controls = sorted({int(m.group(), 16) for m in re.finditer(r"(?<![\w])0x(?:0080|2080)[0-9a-fA-F]{4}(?![\w])", text)})
-    for control in controls:
-        try:
-            result = _data(knowledge.control(hex(control)))
-            annotations.append({"kind": "rm_control", "id": hex(control), "knowledge": result,
-                                "provenance": "stock_control"})
-            controls_found = result.get("controls", [])
-            if controls_found:
-                facts.append({"kind": "rm_control", "id": hex(control), "handlers": [x.get("handler") for x in controls_found if isinstance(x, dict) and x.get("handler")], "resolved": True,
-                              "match_rule": "exact stock control-id form and stock index membership", "provenance": "stock_control"})
-        except Exception as exc:
-            facts.append({"kind": "rm_control", "id": hex(control), "resolved": False,
-                          "error": str(exc), "provenance": "stock_control"})
-    try:
-        handler_result = _data(knowledge.control(function))
-        for row in handler_result.get("controls", []):
-            facts.append({"kind": "rm_control", "id": hex(int(row["id"])), "handler": row.get("handler"),
-                          "owner_class": row.get("owner_class"), "resolved": True,
-                          "provenance": "stock_control"})
-            annotations.append({"kind": "rm_control", "id": hex(int(row["id"])), "handler": row.get("handler"),
-                                "owner_class": row.get("owner_class"), "provenance": "stock_control"})
-    except Exception as exc:
-        annotations.append({"kind": "rm_control_handler", "error": str(exc), "provenance": "stock_control"})
-    if skipped:
-        annotations.append({"kind": "skipped_records", "records": skipped})
-    return facts, annotations
-
-def opacity(text, facts):
-    resolved_offsets = {f["offset"] for f in facts if f["kind"] == "objgpu_child" and f.get("resolved")}
-    resolved_field_sites = {(site["line"], site["base"], f["offset"])
-                            for f in facts if f.get("kind") == "object_field" and f.get("resolved")
-                      for site in f.get("access_sites", [])}
-    unresolved_derefs = sum(1 for line_index, line in enumerate(text.splitlines()) for m in CHILD_DEREF.finditer(line)
-                            if not (m.group(1) == "param_1" and hex(int(m.group(2), 0)) in resolved_offsets)
-                            and (line_index, m.group(1), hex(int(m.group(2), 0))) not in resolved_field_sites)
-    field_candidates = {(f.get("object"), f.get("offset")) for f in facts if f.get("kind") == "object_field"}
-    resolved_fields = {(f.get("object"), f.get("offset")) for f in facts
-                       if f.get("kind") == "object_field" and f.get("resolved")}
-    unresolved_fields = len(field_candidates - resolved_fields)
-    call_candidates = len({int(m.group(2), 0) for m in INDIRECT_CALL.finditer(text)})
-    resolved_calls = len({f["slot"] for f in facts if f["kind"] == "indirect_call" and f.get("resolved")})
-    unresolved_calls = max(0, call_candidates - resolved_calls)
-    register_candidates = sum(1 for f in facts if f["kind"] == "register")
-    resolved_registers = len({f["address"] for f in facts if f["kind"] == "register" and f.get("resolved")})
-    unnamed_registers = max(0, register_candidates - resolved_registers)
-    untyped_receivers = len(set(re.findall(r"\bparam_\d+\b", text)))
-    return {"unresolved_raw_offset_dereferences": unresolved_derefs, "unresolved_object_fields": unresolved_fields,
-            "resolved_object_fields": len(resolved_fields), "unresolved_indirect_calls": unresolved_calls,
-            "unnamed_register_constants": unnamed_registers, "untyped_receivers": untyped_receivers,
-            "total": unresolved_derefs + unresolved_calls + unnamed_registers + untyped_receivers}
-
-def annotate(text, function, knowledge):
-    facts, knowledge_rows = facts_for(text, function, knowledge)
-    comments = []
-    for row in facts:
-        if row["kind"] == "objgpu_child" and row.get("resolved"):
-            classes = row.get("classes_by_chip", {})
-            names = sorted({name for name in classes.values() if name})
-            chip_list = ", ".join(f"{chip}:{name}" for chip, name in sorted(classes.items()))
-            label = names[0] if len(names) == 1 else "chip-dependent child"
-            comments.append(f"/* GPU+{row['offset']}: {label} ({chip_list}) [D stock_gpu_children; I param_1 receiver] */")
-        if row["kind"] == "indirect_call" and row.get("resolved"):
-            names = sorted({f"{x.get('chip', 'chip')}:{x.get('function')}" for x in row["bindings"] if x.get("function")})
-            if names:
-                comments.append(f"/* NVIDIA slot {row['slot']}: {', '.join(names)} [stock_callsites/stock_hal] */")
-        if row["kind"] == "object_field" and row.get("resolved"):
-            names = sorted({f"{field['name']} [{field.get('evidence_tag', '?')}]" for field in row.get("fields", [])
-                            if isinstance(field, dict) and field.get("name")})
-            if names:
-                comments.append(f"/* {row['object']}+{row['offset']}: {', '.join(names)} [stock_fields] */")
-        if row["kind"] in ("objvbios_field", "register", "rm_control") and row.get("resolved"):
-            key = {"objvbios_field": "offset", "register": "address", "rm_control": "id"}[row["kind"]]
-            source = row["provenance"]
-            per_chip = row.get("names_by_chip", {}) if row["kind"] == "register" else {}
-            detail = (", ".join(f"{chip}:{name}" for chip, name in sorted(per_chip.items())) if per_chip else
-                      row.get("name") or row.get("handler") or ", ".join(row.get("handlers", [])) or "resolved")
-            comments.append(f"/* NVIDIA {row['kind']} {row[key]}: {detail} [{source}] */")
-    before_facts = [{**fact, "resolved": False} for fact in facts]
-    decompile = text
-    for row in facts:
-        if row.get("kind") != "object_field" or not row.get("resolved"):
-            continue
-        names = {(field.get("name"), field.get("evidence_tag")) for field in row.get("fields", [])}
-        if len(names) != 1:
-            continue
-        name, tag = next(iter(names))
-        for site in row.get("access_sites", []):
-            base = site["base"]
-            pattern = re.compile(r"\*\s*\(\s*(?:u?long|u?int|u?short|u?char|byte|undefined\d+|void\s*\*)\s*\*?\s*\)\s*\(\s*" + re.escape(base) + r"\s*\+\s*(?:" + re.escape(row["offset"]) + r"|" + str(int(row["offset"], 0)) + r")\s*\)")
-            rendered = decompile.splitlines()
-            if 0 <= site["line"] < len(rendered):
-                rendered[site["line"]] = pattern.sub(f"{base}->{name} /* {name} [{tag}] */", rendered[site["line"]])
-                decompile = "\n".join(rendered)
-    skipped = [record for row in knowledge_rows if row.get("kind") == "skipped_records"
-               for record in row.get("records", [])]
-    return {"function": function, "decompile": decompile + ("\n" + "\n".join(comments) if comments else ""), "comments": comments, "skipped": skipped, "facts": facts, "knowledge": knowledge_rows, "opacity_before": opacity(text, before_facts), "opacity": opacity(text, facts)}
 
 def wait_job(jobs, job_id, timeout=600):
     end = time.monotonic() + timeout
@@ -448,3 +70,528 @@ def wait_job(jobs, job_id, timeout=600):
             return status.get("result") or {}
         time.sleep(0.1)
     return {"error": "timed out waiting for decompile job", "job_id": job_id}
+
+
+def strip(annotated):
+    """The raw decompile of an annotated text (without its footer)."""
+    return NOTE.sub("", annotated)
+
+
+class Knowledge:
+    """Read access to the receiver index and the live field registry. Raises RuntimeError with the reason."""
+
+    def __init__(self, lab_dir="", index_path=""):
+        if not lab_dir:
+            raise RuntimeError("NVIDIA names are disabled: GHIDRA_MCP_VBIOS_LAB_DIR is not set")
+        root = Path(lab_dir).expanduser().resolve()
+        if not (root / "vbioslab" / "stock_fields.py").is_file():
+            raise RuntimeError(f"NVIDIA names are not available: {root} is not a vbios-lab checkout with stock_fields")
+        path = Path(index_path).expanduser()
+        if not path.is_file():
+            raise RuntimeError(f"NVIDIA names are not available: no receiver index at {path}; build it with "
+                               "nv_receiver_index.py")
+        self.db = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, check_same_thread=False)
+        self.meta = {k: json.loads(v) for k, v in self.db.execute("SELECT key, value FROM meta")}
+        if self.meta.get("schema") != 1:
+            raise RuntimeError(f"NVIDIA names are not available: {path} has index schema {self.meta.get('schema')}, not 1")
+        self.lab = root.name
+        if str(root / "vbioslab") not in sys.path:
+            sys.path.append(str(root / "vbioslab"))
+        keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True      # never write into the checkout
+        try:
+            self._fields = importlib.import_module("stock_fields")
+        finally:
+            sys.dont_write_bytecode = keep
+        self.children = {off: (cls, chips.split(",")) for off, cls, chips in self.rows("SELECT off, class, chips FROM child")}
+        self.chips = [t for (t,) in self.rows("SELECT chip FROM hal WHERE class=? GROUP BY chip ORDER BY MIN(rowid)", GPU)]
+        self.classes = {cls for cls, _chips in self.children.values()} | {GPU, "Subdevice"}
+        self.member_class = {"p" + c.removeprefix("OBJ"): c for c in self.classes} | {"pGpu": GPU}
+        self.forms = dict(self.rows("SELECT class, status FROM form"))
+        self.statuses = dict(self.rows("SELECT code, name FROM status"))
+        self.controls = collections.defaultdict(list)
+        for ident, handler, name in self.rows("SELECT id, handler, name FROM control"):
+            self.controls[ident].append((handler, name))
+        self.handlers = {handler: (ident, name) for ident, rows in self.controls.items() for handler, name in rows}
+
+    def rows(self, sql, *args):
+        return self.db.execute(sql, args).fetchall()
+
+    def fields(self, cls, off):
+        return self._fields.lookup(object=cls, offset=hex(off))
+
+    def member_offset(self, cls, member):
+        """Offset of a member the Ghidra database already names (child pointer, HAL slot, registry field), or None."""
+        name = member.removesuffix("_i")
+        found = {off for off, (child, _c) in self.children.items() if cls == GPU and self.member_class.get(member) == child}
+        found = found or {s for s, in self.rows("SELECT DISTINCT slot FROM hal WHERE class=? AND func=?", cls, member)}
+        found = found or {int(r["offset"], 16) for r in self._fields.lookup(object=cls) if r["name"] == name}
+        return found.pop() if len(found) == 1 else None
+
+    def targets(self, cls, slot):
+        """chip -> function of a HAL slot, in chip order."""
+        found = dict(self.rows("SELECT chip, func FROM hal WHERE class=? AND slot=?", cls, slot))
+        return {chip: found[chip] for chip in self.chips if chip in found}
+
+    def register(self, address):
+        return dict(self.rows("SELECT chip, name FROM regname WHERE addr=?", address))
+
+    def register_text(self, address):
+        """Both sources by name: nvgpu headers (NVIDIA) and envytools; they are not checked against each other."""
+        names = self.register(address)
+        nvidia = names.pop("nvgpu", None)
+        return ", ".join(([f"nvgpu {nvidia}"] if nvidia else []) +
+                         (["envytools " + show_chips(names, self.chips, limit=2)] if names else []))
+
+    def param(self, func, idx):
+        """(class, rule, sites, at, other function, value, sites of unknown class, sure) or None."""
+        found = self.rows("SELECT class, rule, sites, at, other, value, open, sure FROM param WHERE func=? AND idx=?", func, idx)
+        return found[0] if found else None
+
+
+def group_chips(by_chip, order):
+    """[(first-last chip, value)] over runs of neighbouring chips; a chip without a value gives value None."""
+    runs = []
+    for chip in order:
+        value = by_chip.get(chip)
+        if runs and runs[-1][2] == value:
+            runs[-1][1] = chip
+        else:
+            runs.append([chip, chip, value])
+    return [(a if a == b else f"{a}-{b}", value) for a, b, value in runs]
+
+
+def show_chips(by_chip, order, limit=3, mark=""):
+    values = set(by_chip.values())
+    if len(values) == 1 and len(by_chip) == len(order):
+        return values.pop() + mark
+    runs = [(chips, v) for chips, v in group_chips(by_chip, order) if v]
+    if limit and len(runs) > limit:
+        return f"{len(values)} targets by chip{mark}"
+    return ", ".join(f"{chips} {v}{mark}" for chips, v in runs)
+
+
+class Site:
+    """One object access or indirect call in the decompile text."""
+    __slots__ = ("pos", "off", "literal", "var", "call", "cls", "sure", "why", "name", "mark", "shown")
+
+    def __init__(self, pos, off, literal, var, call):
+        self.pos, self.off, self.literal, self.var, self.call = pos, off, literal, var, call
+        self.cls = self.why = self.name = None
+        self.sure, self.mark, self.shown = True, "", False    # shown: the decompile itself prints the name
+
+
+def _open_paren(text, close):
+    depth = 0
+    for i in range(close, -1, -1):
+        depth += (text[i] == ")") - (text[i] == "(")
+        if not depth:
+            return i
+    return -1
+
+
+def _scale(kind, stars):
+    """Bytes per unit of pointer arithmetic on a value of this type; None when the type is not known."""
+    return 1 if not stars and kind in SIZES else 8 if stars > 1 else SIZES.get(kind)
+
+
+class Function:
+    """One decompiled function with the class of each access, as far as it is established."""
+
+    def __init__(self, text, name, knowledge):
+        self.text, self.name, self.k = text, name, knowledge
+        brace = re.search(r"^\{", text, re.M)
+        self.body = brace.start() if brace else 0
+        self.types = {v: (t, len(s)) for t, s, v in DECLARATION.findall(text)}
+        head = text[:self.body]
+        start = head.rfind("(")
+        self.signature = [(m.group(3), m.end(3)) for m in PARAMETER.finditer(head, start)]
+        self.types.update({m.group(3): (m.group(1), len(m.group(2))) for m in PARAMETER.finditer(head, start)})
+        self.writes = collections.Counter(re.findall(r"(?<![\w*.>])(\w+) (?:[-+*/%|&^]|<<|>>)?= ", text[self.body:]))
+        self.conflicts, self.receivers = [], {}
+        self.by_offset = collections.defaultdict(list)
+        for at, cls, off, width, rw, base in knowledge.rows(
+                "SELECT at, class || CASE sure WHEN 1 THEN '' ELSE '?' END, off, width, rw, base FROM access WHERE func=?", name):
+            self.by_offset[off].append((at, cls, width, rw, base))
+        self._receivers()
+        self.sites = [s for s in self._sites() if s.pos > self.body]
+        self._classes()
+        for site in self.sites:
+            self._name(site)
+
+    def _receivers(self):
+        clash = {i: json.loads(c) for i, c in self.k.rows("SELECT idx, classes FROM conflict WHERE func=?", self.name)}
+        for idx, (var, _end) in enumerate(self.signature):
+            kind, stars = self.types[var]
+            if stars == 1 and kind in self.k.classes:
+                self.receivers[var] = (kind, True, "typed in the Ghidra database")
+                continue
+            row = self.k.param(self.name, idx) if idx < 6 else None
+            if row:
+                self.receivers[var] = (row[0], bool(row[7]), row[1] + (f", {row[2]} sites" if row[2] else "") + (
+                    f", {row[6]} call sites of unknown class" if row[6] else ""))
+            elif idx in clash:
+                self.conflicts.append(f"{var}: callers pass different classes {clash[idx]}")
+            else:
+                loads = {off for off, rows in self.by_offset.items() if off in self.k.children
+                         for r in rows if r[4] == f"p{idx}" and r[2] == 8 and r[3] == "r"}
+                if len(loads) >= 3:
+                    self.receivers[var] = (GPU, False, f"reads {len(loads)} OBJGPU child offsets")
+
+    def _sites(self):
+        text = self.text
+        for m in PLUS.finditer(text):
+            value, end = int(m.group(1), 0), m.start()
+            if text[end - 1] == ")":
+                start = _open_paren(text, end - 1)
+                cast = CAST.search(text, 0, start) if start > 0 else None
+                if not cast or cast.end() != start:
+                    continue
+                unit, var, begin = _scale(cast.group(2), len(cast.group(3)) - len(cast.group(1))), None, cast.start()
+            else:
+                token = re.search(r"(\(long\))?(\w+)$", text[max(0, end - 60):end])
+                if not token:
+                    continue
+                var, begin = token.group(2), end - len(token.group())
+                unit = 1 if token.group(1) else _scale(*self.types.get(var, (None, 0)))
+            if var and FRAME.match(var) or text[begin - 1] != "(":
+                continue
+            cast = CAST.search(text, max(0, begin - 40), begin - 1)
+            if not cast or cast.end() != begin - 1 or not unit:
+                continue                                     # an address calculation, or an unknown element size
+            call = cast.group(2) == "code" and len(cast.group(1)) == 2
+            yield Site(m.end(1), value * unit, m.group(1), var, call)
+        for m in SUBSCRIPT.finditer(text):
+            kind, stars = self.types.get(m.group(1), (None, 0))
+            if stars and _scale(kind, stars):
+                call = text[max(0, m.start() - 10):m.start()].endswith("(*(code *)")
+                yield Site(m.end(2), int(m.group(2), 0) * _scale(kind, stars), m.group(2), m.group(1), call)
+        for m in DAT_OFFSET.finditer(text):
+            if _scale(*self.types.get(m.group(2), (None, 0))) == 1:
+                yield Site(m.end(1), int(m.group(1), 16), "DAT", m.group(2), False)
+
+        for m in MEMBER.finditer(text):
+            kind, stars = self.types.get(m.group(1), (None, 0))
+            cls = kind if stars == 1 and kind in self.k.classes else self.k.member_class.get(m.group(1))
+            unnamed = UNNAMED.match(m.group(2))
+            if not cls:
+                continue
+            site = Site(m.end(2), int(unnamed.group(2), 16) if unnamed else m.group(2),
+                        "0x" + unnamed.group(2) if unnamed else "", m.group(1), bool(unnamed) and unnamed.group(1) == "hal")
+            site.cls, site.why = cls, f"{m.group(1)} is typed {cls} in the Ghidra database"
+            if not unnamed:
+                off = self.k.member_offset(cls, m.group(2))
+                site.name, site.shown, site.mark = m.group(2), True, "?" if m.group(2).endswith("_i") else ""
+                site.call = m.group(2).startswith("_nv")
+                if off is not None:
+                    site.off, site.literal = off, "member"
+            yield site
+
+    def _classes(self):
+        for site in self.sites:
+            if site.cls:
+                continue
+            known = {r[1] for r in self.by_offset.get(site.off, ())}
+            by_code, firm = known.pop() if len(known) == 1 else None, True
+            if by_code and by_code.endswith("?"):
+                by_code, firm = by_code[:-1], False
+            stable = site.var in self.receivers and not self.writes[site.var]
+            cls, sure, why = self.receivers[site.var] if stable else (None, True, None)
+            if cls and by_code and cls != by_code:
+                self.conflicts.append(f"{site.var}+{site.off:#x}: {cls} by parameter, {by_code} by the instructions")
+            elif cls:
+                site.cls, site.sure, site.why = cls, sure, f"{site.var} is {cls} ({why})"
+            elif by_code:
+                site.cls, site.sure = by_code, firm
+                site.why = f"every instruction at +{site.off:#x} in this function uses {by_code}"
+        # A local whose every definition loads the same child.
+        loads = {s.pos: self.k.children[s.off][0] for s in self.sites if s.cls == GPU and s.sure and s.off in self.k.children}
+        found = collections.defaultdict(list)
+        for m in re.finditer(r"(?<![\w*.>])(\w+) = \*\(\w+ \*+\)\(\w+ \+ (?:0x[0-9a-fA-F]+|\d+)(?=\);)", self.text):
+            found[m.group(1)].append(loads.get(m.end()))
+        for site in self.sites:
+            defs = found.get(site.var, ())
+            if not site.cls and defs and len(defs) == self.writes[site.var] and len(set(defs)) == 1 and defs[0]:
+                site.cls, site.why = defs[0], f"{site.var} is only ever loaded from the {defs[0]} child pointer"
+
+    def _name(self, site):
+        if not site.cls or site.name:
+            return
+        if site.call:
+            targets = self.k.targets(site.cls, site.off)
+            if targets:
+                site.mark = "" if self.k.forms.get(site.cls) == "verified" and site.sure else "?"
+                site.name = f"{site.cls}: " + show_chips(targets, self.k.chips, mark=site.mark)
+            return
+        if site.cls == GPU and site.off in self.k.children:
+            site.name = self.k.children[site.off][0]
+        else:
+            rows = self.k.fields(site.cls, site.off)
+            names = sorted({r["name"] for r in rows})
+            if len(names) > 1:
+                self.conflicts.append(f"{site.cls}+{site.off:#x}: sources name it {' and '.join(names)}")
+                site.name, site.mark = " or ".join(names), "?"
+            elif names:
+                site.name = names[0]
+                site.mark = "?" if any(r["evidence_tag"] == "I" for r in rows) else ""
+        if site.name and not site.sure:
+            site.mark = "?"
+
+    def _constants(self):
+        """(position, note) for register addresses, control IDs, status codes and helper roles."""
+        out, text = [], self.text
+        refs = {addr for (addr,) in self.k.rows("SELECT DISTINCT addr FROM regref WHERE func=?", self.name)}
+        taken = {s.pos for s in self.sites}
+        for m in re.finditer(r"\b(_nv\d+rm)\(", text):
+            if m.start() < self.body:
+                continue
+            if m.group(1) in ROLES and m.group(1) not in {n for _p, n, _x in out}:
+                out.append((m.end(1), m.group(1), ROLES[m.group(1)]))
+        for m in CONSTANT.finditer(text, self.body):
+            value = int(m.group(1), 16)
+            if m.end() in taken:
+                continue
+            statement = text[text.rfind(";", 0, m.start()) + 1:m.start()]
+            if value in refs and re.search(r"_nv05(3907|3912|3913)rm\(", statement):
+                names = {c: n for c, n in self.k.register(value).items() if c != "nvgpu"}
+                if len(set(names.values())) > 1:
+                    self.conflicts.append(f"register {value:#x}: " + show_chips(names, self.k.chips, limit=0))
+                if self.k.register_text(value):
+                    out.append((m.end(), "register", self.k.register_text(value)))
+            elif value > 0xffff and value in self.k.controls and not any(h + "(" in statement for h in LOG_HELPERS) \
+                    and not re.search(r"[-+&|^] ?$", statement):       # NV0000 IDs look like any small constant
+                handler, name = self.k.controls[value][0]
+                out.append((m.end(), "control", f"{name or 'control'}, handler {handler}"))
+            elif statement.strip().endswith("return") and value > 1 and value in self.k.statuses:
+                out.append((m.end(), "status", self.k.statuses[value] + "?"))
+        return out
+
+    def annotated(self):
+        notes = [(end, self.receivers[v][0] + ("" if self.receivers[v][1] else "?")) for v, end in self.signature
+                 if v in self.receivers and self.types[v][0] != self.receivers[v][0]]
+        for s in self.sites:
+            if s.name and not s.shown:
+                real = "" if s.literal != "DAT" and int(s.literal, 0) == s.off else f"+{s.off:#x} "
+                tail = s.mark if s.mark and not s.name.endswith(s.mark) else ""
+                notes.append((s.pos, real + s.name + tail))
+            elif s.shown and s.literal:                        # the typed text hides the offset: give it back
+                targets = self.k.targets(s.cls, s.off) if s.call else {}
+                mark = "" if self.k.forms.get(s.cls) == "verified" else "?"
+                notes.append((s.pos, f"+{s.off:#x} {show_chips(targets, self.k.chips, mark=mark) if targets else ''}".rstrip()))
+        notes += [(pos, note) for pos, _kind, note in self._constants()]
+        out, last = [], 0
+        for pos, note in sorted(notes):
+            out += [self.text[last:pos], " /*@", note.replace("*", ""), "*/"]
+            last = pos
+        return "".join(out) + self.text[last:]
+
+    def counts(self):
+        state = {}
+        for s in self.sites:
+            key = (s.cls or s.var or "nested", s.off, s.call)
+            state[key] = "candidate" if s.name and s.mark else "named" if s.name else "unnamed" if s.cls else "unknown"
+        out = {"offsets": collections.Counter(), "calls": collections.Counter()}
+        for (_o, _off, call), value in state.items():
+            out["calls" if call else "offsets"][value] += 1
+        return out, state
+
+    def footer(self, shown=""):
+        count, state = self.counts()
+
+        def listing(kind, call, limit=10):
+            by = collections.defaultdict(list)
+            for (owner, off, is_call), value in sorted(state.items(), key=str):
+                if value == kind and is_call == call:
+                    by[owner].append(f"+{off:#x}")
+            total = sum(map(len, by.values()))
+            left, parts = limit, []
+            for owner, offs in by.items():
+                if left > 0:
+                    parts.append(f"{owner} {' '.join(offs[:left])}")
+                    left -= len(offs)
+            return ("; ".join(parts) + (f" and {total - limit} more" if total > limit else "")) if total else ""
+
+        lines = ["/*@ nv notes. Every comment that starts with @ was added; ? = inferred, check before citing."]
+        if self.name in self.k.handlers:
+            ident, name = self.k.handlers[self.name]
+            lines.append(f"handler of RM control {ident:#x} {name or ''}".rstrip())
+        for var, (cls, sure, why) in self.receivers.items():
+            lines.append(f"{var}: {cls}{'' if sure else '?'} ({why})")
+        scaled = sorted({s.var for s in self.sites if s.var and s.literal not in ("", "DAT", "member") and int(s.literal, 0) != s.off})
+        for var in scaled[:4]:
+            kind, stars = self.types[var]
+            lines.append(f"{var} is {kind} {'*' * stars}: the code counts {_scale(kind, stars)}-byte units, these notes count bytes")
+        c = count["offsets"]
+        if c:
+            lines.append(f"offsets: {c['named']} named, {c['candidate']} inferred, {c['unnamed']} without a field name, "
+                         f"{c['unknown']} on an object of unknown class")
+            for label, kind in (("no field name", "unnamed"), ("unknown class", "unknown")):
+                if c[kind]:
+                    lines.append(f"  {label}: {listing(kind, False)}")
+        c = count["calls"]
+        if c:
+            lines.append(f"indirect call slots: {c['named']} resolved, {c['candidate']} inferred, "
+                         f"{c['unnamed'] + c['unknown']} not resolved")
+            for kind in ("unnamed", "unknown"):
+                if c[kind]:
+                    lines.append(f"  {'no recorded binding' if kind == 'unnamed' else 'unknown class'}: {listing(kind, True)}")
+        lines += [f"CONFLICT {x}" for x in dict.fromkeys(self.conflicts)]
+        if self.k.meta.get("vbios_lab") != self.k.lab:
+            lines.append(f"index built from {self.k.meta.get('vbios_lab')}, fields read from {self.k.lab}")
+        if shown:
+            lines.append(shown)
+        lines.append('evidence: detail="0x2e7" | "param_1" | "all"; code excerpt: lines="0x2e7" | "120-180"; raw=true')
+        return "\n".join(lines) + " */"
+
+    # Evidence on request -------------------------------------------------------------------------------------------
+
+    def chain(self, func, idx, depth=6):
+        """How a parameter got its class, back to a seed."""
+        out = []
+        while depth and (row := self.k.param(func, idx)):
+            cls, rule, sites, at, other, value, unknown, _sure = row
+            who = f"{func} result" if idx < 0 else f"{func} arg{idx + 1}"
+            text = {"caller": f"{other} passes {value} at {at or 0:#x}",
+                    "hal caller": f"{other} passes {value} at {at or 0:#x} in a HAL call",
+                    "passed to": f"goes to {other} as {value} at {at or 0:#x}",
+                    "register aperture": f"its +0x4120 is the aperture given to {other} at {at or 0:#x}",
+                    "returns": "every return path gives this class", "GPU HAL binding": "bound in an OBJGPU HAL slot",
+                    "control handler": "exported by that control class"}[rule]
+            out.append(f"{who} = {cls}: {text}" + (f"; {sites} sites, none disagree" if sites else "") +
+                       (f", {unknown} call sites pass an unknown class" if unknown else ""))
+            root = re.match(r"\[*(?:p(\d)|R:(\w+))", value or "")
+            if not root or rule == "register aperture":
+                break
+            func, idx, depth = (root.group(2), -1, depth - 1) if root.group(2) else (other, int(root.group(1)), depth - 1)
+        return out
+
+    def detail(self, query):
+        query = str(query).strip()
+        names = [v for v, _end in self.signature]
+        if query == "all":
+            _count, state = self.counts()
+            keys = sorted({(o, off) for (o, off, _c) in state if isinstance(off, int)})
+            head = [line for v in names for line in self.detail(v).split("\n")]
+            return "\n".join(head + [self._short(o, off) for o, off in keys])
+        if query in names:
+            idx = names.index(query)
+            if self.types[query][0] in self.k.classes:
+                return f"{query}: typed {self.types[query][0]} in the Ghidra database; the plate comment has the proof"
+            clash = self.k.rows("SELECT classes FROM conflict WHERE func=? AND idx=?", self.name, idx)
+            if clash:
+                return f"{query}: no class, conflicting votes {clash[0][0]}"
+            return "\n".join(self.chain(self.name, idx)) or f"{query}: no class is established" + (
+                f"; candidate {self.receivers[query][0]}: {self.receivers[query][2]}" if query in self.receivers else "")
+        try:
+            off = int(query.lstrip("+"), 0)
+        except ValueError:
+            return 'detail takes an offset ("0x2e7"), a parameter of this function or "all"'
+        return "\n".join(self._offset(off)) or f"no access at +{off:#x} in {self.name}"
+
+    def _short(self, owner, off):
+        site = next(s for s in self.sites if s.off == off and owner in (s.cls, s.var, "nested"))
+        where = " ".join(f"{r[0]:#x}{'(w)' if 'w' in r[3] else ''}" for r in self.by_offset.get(off, ())[:6])
+        return f"{owner}+{off:#x} {(site.name or '-') + ('' if (site.name or '').endswith('?') else site.mark)} | " \
+               f"{site.why or 'class unknown'} | {where}"
+
+    def _offset(self, off):
+        out, seen = [], set()
+        for at, cls, width, rw, base in self.by_offset.get(off, ()):
+            out.append(f"{at:#x} {'write' if 'w' in rw else 'read'} {width} bytes, object {base} = {cls or 'unknown class'}")
+        for site in self.sites:
+            if site.off != off or not site.cls or (site.cls, site.call) in seen:
+                continue
+            seen.add((site.cls, site.call))
+            out.append(f"{site.cls}+{off:#x}: {site.why}")
+            if site.call:
+                targets = self.k.targets(site.cls, off)
+                out.append(f"  slot, call form {self.k.forms.get(site.cls)}: " +
+                           (show_chips(targets, self.k.chips, limit=0) or "no recorded binding"))
+                continue
+            if site.cls == GPU and off in self.k.children:
+                cls, chips = self.k.children[off]
+                absent = [c for c in self.k.chips if c not in chips]
+                out.append(f"  child {cls} (stock_gpu_children)" + (f"; not on {', '.join(absent)}" if absent else ""))
+            for r in self.k.fields(site.cls, off):
+                out.append(f"  {r['name']} [{r['evidence_tag']}] {r['meaning']} {r['citation']}")
+            users = self.k.rows("SELECT func, MAX(instr(rw,'w')>0) FROM access WHERE class=? AND off=? GROUP BY func", site.cls, off)
+            for label, flag in (("written", 1), ("only read", 0)):
+                names = [f for f, w in users if w == flag]
+                out.append(f"  {label} in {len(names)} functions on an established {site.cls}: " + ", ".join(names[:12]) +
+                           (f" and {len(names) - 12} more" if len(names) > 12 else ""))
+        return out
+
+
+def select_lines(text, query):
+    """'120-180' or a token: the numbered lines, with 3 lines of context for a token."""
+    lines = text.split("\n")
+    m = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", query)
+    if m:
+        keep = set(range(max(1, int(m.group(1))), min(len(lines), int(m.group(2))) + 1))
+    else:
+        token = re.compile(r"(?<!\w)" + re.escape(query.strip()) + r"(?!\w)", re.I)
+        keep = {k for n, line in enumerate(lines, 1) if token.search(line)
+                for k in range(max(1, n - 3), min(len(lines), n + 3) + 1)}
+    out, last = [], 0
+    for n in sorted(keep):
+        if n > last + 1:
+            out.append("  ...")
+        out.append(f"{n:5} {lines[n - 1]}")
+        last = n
+    return "\n".join(out), f"shown: {len(keep)} of {len(lines)} lines (lines={query!r})"
+
+
+def render(raw, name, knowledge, lines="", detail=""):
+    """The nv_decompile reply for a raw decompile."""
+    f = Function(raw, name, knowledge)
+    if detail:
+        return f"{name}\n{f.detail(detail)}"
+    text, shown = f.annotated(), ""
+    if lines:
+        text, shown = select_lines(text, lines)
+    elif len(text) > MAX_CHARS:
+        cut = text.rfind("\n", 0, MAX_CHARS)
+        n, total = text.count("\n", 0, cut) + 1, text.count("\n") + 1
+        text, shown = text[:cut], f'TRUNCATED: lines 1-{n} of {total}; next: lines="{n + 1}-{min(total, 2 * n)}"'
+    return text.rstrip() + "\n" + f.footer(shown)
+
+
+def plate(raw, name, knowledge):
+    """Comment lines for nv_apply: receivers and names, one per line, no code."""
+    f = Function(raw, name, knowledge)
+    out = [f"{v}: {c}{'' if sure else '?'}" for v, (c, sure, _w) in f.receivers.items()]
+    out += sorted({f"{s.cls}+{s.off:#x}: {s.name}{'' if s.name.endswith('?') else s.mark}" for s in f.sites if s.name and not s.shown})
+    return out
+
+
+def render_instructions(rows, knowledge=None):
+    """Compact disassembly: one line per instruction, call targets and established names after ';'."""
+    out = []
+    for r in rows:
+        at, notes = int(r["address"], 16), []
+        if r.get("via"):
+            notes.append(f"{r['target']} <- {r['via']}")
+        elif r.get("target"):
+            notes.append(r["target"])
+        if knowledge:
+            notes += _instruction_names(at, knowledge)
+        code = f"{r['address']} {r['mnemonic']} {r['operands']}".replace("qword ptr ", "").rstrip()
+        out.append(("> " if r.get("match") else "  " if any("match" in x for x in rows) else "") + code +
+                   (" ; " + "; ".join(notes) if notes else ""))
+    return "\n".join(out)
+
+
+def _instruction_names(at, k):
+    out = []
+    for cls, off in k.rows("SELECT class, off FROM access WHERE at=? AND class IS NOT NULL", at):
+        if cls == GPU and off in k.children:
+            out.append(f"OBJGPU.{k.children[off][0]}")
+            continue
+        rows = k.fields(cls, off)
+        names = sorted({r["name"] + ("?" if r["evidence_tag"] == "I" else "") for r in rows})
+        out.append(f"{cls}+{off:#x}" + (" " + " or ".join(names) if names else ""))
+    for cls, slot in k.rows("SELECT class, slot FROM icall WHERE at=? AND class IS NOT NULL", at):
+        mark = "" if k.forms.get(cls) == "verified" else "?"
+        out.append(f"{cls} slot {slot:#x}: " + (show_chips(k.targets(cls, slot), k.chips, mark=mark) or "no recorded binding"))
+    for addr, in k.rows("SELECT addr FROM regref WHERE at=?", at):
+        out.append(f"register {addr:#x} {k.register_text(addr)}".rstrip())
+    return out

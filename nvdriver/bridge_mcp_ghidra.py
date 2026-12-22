@@ -9,6 +9,7 @@
 import sys
 import json
 import os
+import re
 import time
 import requests
 import argparse
@@ -16,7 +17,7 @@ import logging
 from urllib.parse import urljoin
 
 from mcp.server.fastmcp import FastMCP
-from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME, VBIOS_LAB_DIR
+from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME, NV_INDEX, VBIOS_LAB_DIR
 from capability_catalog import catalog
 from decompile_jobs import START_WAIT, DecompileJobs
 import nv_analysis
@@ -483,8 +484,20 @@ _NV_KNOWLEDGE = None
 def _nv_knowledge():
     global _NV_KNOWLEDGE
     if _NV_KNOWLEDGE is None:
-        _NV_KNOWLEDGE = nv_analysis.VbiosKnowledge(VBIOS_LAB_DIR)
+        _NV_KNOWLEDGE = nv_analysis.Knowledge(VBIOS_LAB_DIR, NV_INDEX)
     return _NV_KNOWLEDGE
+
+
+def _nv_knowledge_or_none():
+    try:
+        return _nv_knowledge()
+    except Exception:
+        return None
+
+
+def _nv_target(function: str) -> dict:
+    """{"address": ...} or {"name": ...} for a function given either way."""
+    return {"address": function} if re.fullmatch(r"0x[0-9a-fA-F]+|[0-9a-fA-F]{7,}", function) else {"name": function}
 
 
 def _nv_get_text(target: dict) -> dict:
@@ -504,34 +517,37 @@ def _normal_address(address: str) -> str:
     return value if value.startswith("0x") else ("0x" + value if value and all(c in "0123456789abcdefABCDEF" for c in value) else value)
 
 
-def _nv_result(target: dict) -> dict:
+@mcp.tool()
+def nv_decompile(name: str = "", address: str = "", lines: str = "", detail: str = "", raw: bool = False) -> str:
+    """Decompile a stock NVIDIA function with known names placed in the code. Use this first for stock-driver questions.
+
+    Added comments look like /*@OBJVBIOS*/; "?" = inferred. Original offsets stay. The footer counts what has no name.
+    lines: only part of the code, "120-180" or a token such as "0x2e7". detail: evidence for "0x2e7", "param_1" or "all"
+    (who else reads or writes that field, targets per chip, sources). raw: the unchanged decompile.
+    For registers, argument setup or exact stores use search_function_disassembly.
+    """
+    if bool(name) == bool(address):
+        return "error: provide exactly one of name or address"
+    result = _nv_get_text({"name": name} if name else {"address": address})
+    if "error" in result:
+        return "error: " + str(result["error"])
+    text, function = result.get("decompiled", ""), result.get("name") or name or address
+    if raw:
+        return text
     try:
         knowledge = _nv_knowledge()
     except Exception as exc:
-        return {"error": str(exc)}
-    raw = _nv_get_text(target)
-    if "error" in raw:
-        return raw
-    code = raw.get("decompiled", "")
-    function = raw.get("name") or target.get("name") or raw.get("address") or "unknown"
-    return nv_analysis.annotate(code, function, knowledge)
-
-
-@mcp.tool()
-def nv_decompile(name: str = "", address: str = "") -> dict:
-    """Decompile and mechanically annotate NVIDIA patterns from configured vbios-lab data.
-
-    Set GHIDRA_MCP_VBIOS_LAB_DIR to enable this opt-in tool. It returns
-    decompile text, provenance-bearing facts, and opacity counts.
-    """
-    if bool(name) == bool(address):
-        return {"error": "provide exactly one of name or address"}
-    return _nv_result({"name": name} if name else {"address": address})
+        return f"{text.rstrip()}\n/*@ {exc}. This is the plain decompile. */"
+    try:
+        return nv_analysis.render(text, function, knowledge, lines, detail)
+    except Exception as exc:
+        logger.exception("nv_decompile %s", function)
+        return f"{text.rstrip()}\n/*@ Annotation failed ({type(exc).__name__}: {exc}). This is the plain decompile. */"
 
 
 @mcp.tool()
 def nv_opacity(functions: list[str] | str) -> dict:
-    """Rank up to 10 functions by opacity within a 60 second total budget."""
+    """Rank up to 10 stock functions by how many offsets and indirect calls have no name (60 second budget)."""
     names = [functions] if isinstance(functions, str) else list(functions)
     if not names:
         return {"error": "provide at least one function name or address"}
@@ -540,37 +556,27 @@ def nv_opacity(functions: list[str] | str) -> dict:
     rows = []
     deadline = time.monotonic() + 60
     for target in names:
-        if time.monotonic() >= deadline:
-            rows.extend({"function": rest, "error": "nv_opacity total time budget exhausted"}
-                        for rest in names[len(rows):])
-            break
-        query = {"name": target} if not target.lower().startswith("0x") else {"address": target}
         try:
             knowledge = _nv_knowledge()
-            started = decompile_jobs.start(ghidra_server_url, query, 0, 0)
-            if not started.get("accepted"):
-                result = started
-            else:
-                result = nv_analysis.wait_job(decompile_jobs, started["job_id"], timeout=max(0, deadline-time.monotonic()))
-                if "error" not in result:
-                    result = nv_analysis.annotate(result.get("decompiled", ""), result.get("name") or target, knowledge)
+            started = decompile_jobs.start(ghidra_server_url, _nv_target(target), 0, 0)
+            result = started if not started.get("accepted") else nv_analysis.wait_job(
+                decompile_jobs, started["job_id"], timeout=max(0, deadline - time.monotonic()))
+            if "error" in result:
+                rows.append({"function": target, "error": result["error"]})
+                continue
+            count, _state = nv_analysis.Function(result.get("decompiled", ""), result.get("name") or target,
+                                                 knowledge).counts()
+            rows.append({"function": target, "offsets": dict(count["offsets"]), "indirect_calls": dict(count["calls"]),
+                         "without_name": sum(c.get(k, 0) for c in count.values() for k in ("unnamed", "unknown"))})
         except Exception as exc:
-            result = {"error": str(exc)}
-        rows.append({"function": target, "opacity_before": result.get("opacity_before", {}),
-                     "opacity_after": result.get("opacity", {}), "opacity": result.get("opacity", {}),
-                     "facts": result.get("facts", []), "error": result.get("error")})
-    return {"functions": sorted(rows, key=lambda row: ("error" not in row, row.get("opacity", {}).get("total", 0)), reverse=True),
-            "metric": "heuristic pattern counts; review facts and provenance"}
+            rows.append({"function": target, "error": str(exc)})
+    return {"functions": sorted(rows, key=lambda row: row.get("without_name", -1), reverse=True)}
 
 
 @mcp.tool()
 def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing: bool = False) -> dict:
-    """Prepare or persist NVIDIA knowledge as plate comments; writes default off.
-
-    Non-dry execution writes comments to the active project and appends a
-    JSONL audit record at GHIDRA_MCP_NV_APPLY_LEDGER (default under user state).
-    Existing plate text is preserved around an idempotent generated section;
-    set replace_existing=True to explicitly replace the full plate comment.
+    """Write the names nv_decompile found as plate comments. Only for a requested database update; dry_run=True
+    (default) shows the plan. Existing plate text is kept unless replace_existing=True; each write is logged.
     """
     names = [functions] if isinstance(functions, str) else list(functions)
     try:
@@ -579,15 +585,13 @@ def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing:
         return {"error": str(exc), "dry_run": dry_run}
     planned, comments, seen_addresses = [], [], set()
     for target in names:
-        query = {"name": target} if not target.lower().startswith("0x") else {"address": target}
-        raw = _nv_get_text(query)
+        raw = _nv_get_text(_nv_target(target))
         if "error" in raw:
             planned.append({"function": target, "error": raw["error"]})
             continue
         function = raw.get("name") or target
         decompiled = raw.get("decompiled", "")
-        annotated = nv_analysis.annotate(decompiled, function, knowledge)
-        comment = "\n".join(annotated.get("comments", []))
+        comment = "\n".join(nv_analysis.plate(decompiled, function, knowledge))
         address = _normal_address(raw.get("address") or (target if target.startswith("0x") else ""))
         if address:
             resolved = _nv_resolve_entry(address)
@@ -597,8 +601,7 @@ def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing:
                 continue
             address = _normal_address(resolved["address"])
             function = resolved.get("name") or function
-        item = {"function": function, "address": address, "comment": comment,
-                "facts": annotated["facts"], "opacity": annotated["opacity"]}
+        item = {"function": function, "address": address, "comment": comment}
         planned.append(item)
         if address and comment and address not in seen_addresses:
             seen_addresses.add(address)
@@ -635,23 +638,49 @@ def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing:
                 "ledger_written": False, "ledger_error": str(exc)}
     return {"dry_run": False, "write_result": result, "ledger": ledger, "ledger_written": True}
 
+def _asm(endpoint: str, params: dict, include_bytes: bool) -> dict:
+    """A disassembly reply with one text line per instruction; the full records with include_bytes."""
+    result = safe_get_json(endpoint, {k: v for k, v in params.items() if v is not None})
+    if include_bytes or not isinstance(result, dict) or not isinstance(result.get("instructions"), list):
+        return result
+    rows = result.pop("instructions")
+    result.pop("body", None)
+    result["instructions"] = nv_analysis.render_instructions(rows, _nv_knowledge_or_none())
+    return result
+
+
 @mcp.tool()
-def disassemble_function(address: str, offset: int = 0, limit: int = 50,
-                         start_address: str = None) -> dict:
+def disassemble_function(address: str, offset: int = 0, limit: int = 50, start_address: str = None,
+                         include_bytes: bool = False) -> dict:
+    """Consecutive instructions of a function, one text line each, with call targets after ";".
+
+    Page with offset/limit, or start at start_address (snaps to the instruction at or before it). To look for an
+    offset, register, constant or call, use search_function_disassembly instead: it costs far less.
+    include_bytes returns records with the instruction bytes.
     """
-    Get assembly code (address: bytes; mnemonic operands) for a function.
-    Paginate with offset/limit (default 50 lines).
-    Use start_address (hex, e.g. "0x10205642") to jump directly to an
-    instruction within the function without guessing offset index values.
-    start_address snaps to the nearest instruction at or before the given
-    address, so it no longer needs to land exactly on an instruction
-    boundary -- check the response's "resolved_start_address" field to see
-    what it snapped to.
+    return _asm("disassemble_function", {"address": address, "offset": offset, "limit": limit,
+                                         "start_address": start_address}, include_bytes)
+
+
+@mcp.tool()
+def search_function_disassembly(address: str, mnemonic: str | None = None, operand_pattern: str | None = None,
+                                operand_match_mode: str = "substring", max_results: int = 200, context: int = 0,
+                                include_bytes: bool = False) -> dict:
+    """Only the instructions of one function that match, e.g. operand_pattern "+ 0x2e7]", "0x1373f0|0x132040"
+    (operand_match_mode="regex"), "R12", or a callee name; mnemonic is a prefix such as "CALL".
+
+    context=6 adds the instructions around each match (">" marks matches): use it for call argument setup.
+    An indirect call shows the load behind its retpoline thunk. total_scanned and total_matched say what is left out.
     """
-    params = {"address": address, "offset": offset, "limit": limit}
-    if start_address is not None:
-        params["start_address"] = start_address
-    return safe_get_json("disassemble_function", params)
+    return _asm("search_function_disassembly", {
+        "address": address, "mnemonic": mnemonic, "operand_pattern": operand_pattern,
+        "operand_match_mode": operand_match_mode, "max_results": max_results, "context": context}, include_bytes)
+
+
+@mcp.tool()
+def disassemble_range(address: str, count: int = 20, include_bytes: bool = False) -> dict:
+    """count consecutive instructions from any code address, also outside a function; next_address continues."""
+    return _asm("disassemble_range", {"address": address, "count": count}, include_bytes)
 
 @mcp.tool()
 def set_decompiler_comment(address: str, comment: str, comment_type: str = "eol") -> str:
