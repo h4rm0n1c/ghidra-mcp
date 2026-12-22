@@ -6,6 +6,7 @@
 # ]
 # ///
 
+import asyncio
 import sys
 import json
 import os
@@ -17,10 +18,11 @@ import logging
 from urllib.parse import urljoin
 
 from mcp.server.fastmcp import FastMCP
-from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME, NV_INDEX, VBIOS_LAB_DIR
+from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME, NV_INDEX, NV_SEARCH_INDEX, VBIOS_LAB_DIR
 from capability_catalog import catalog
 from decompile_jobs import START_WAIT, DecompileJobs, program_of
 import nv_analysis
+import nv_search as driver_search
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8082/"
 
@@ -103,6 +105,15 @@ def safe_get_json(endpoint: str, params: dict = None) -> dict | list:
     return get_json_and_program(endpoint, params)[0]
 
 
+_LAST_PROGRAM = ""
+
+
+def _note_program(program: str) -> None:
+    """The file that Ghidra last answered for. nv_search does not ask, but it warns when this is another file."""
+    global _LAST_PROGRAM
+    _LAST_PROGRAM = program or _LAST_PROGRAM
+
+
 def get_json_and_program(endpoint: str, params: dict = None) -> tuple[dict | list, str]:
     """The parsed reply and which file the backend had open when it gave it."""
     if busy := decompile_jobs.busy():
@@ -114,6 +125,7 @@ def get_json_and_program(endpoint: str, params: dict = None) -> tuple[dict | lis
         response = requests.get(url, params=params, timeout=30)
         response.encoding = "utf-8"
         if response.ok:
+            _note_program(program_of(response))
             return response.json(), program_of(response)
         return {"error": f"HTTP {response.status_code}: {response.text.strip()[:200]}"}, ""
     except Exception as e:
@@ -491,6 +503,7 @@ def _nv_knowledge(program: str):
     """The NVIDIA names, only for a reply about the driver file that they were taken from. `program` is the
     backend's stamp on that same reply, so a switch by any client cannot come between the two."""
     global _NV_KNOWLEDGE
+    _note_program(program)
     if _NV_KNOWLEDGE is None:
         _NV_KNOWLEDGE = nv_analysis.Knowledge(VBIOS_LAB_DIR, NV_INDEX)
     _NV_KNOWLEDGE.check_program(program)
@@ -552,6 +565,33 @@ def nv_decompile(name: str = "", address: str = "", lines: str = "", detail: str
     except Exception as exc:
         logger.exception("nv_decompile %s", function)
         return f"{text.rstrip()}\n/*@ Annotation failed ({type(exc).__name__}: {exc}). This is the plain decompile. */"
+
+
+_NV_SEARCH = None
+
+
+@mcp.tool()
+async def nv_search(value: str = "", kind: str = "", mnemonic: str = "", pattern: str = "", object_class: str = "",
+                    function: str = "", offset: int = 0, limit: int = 60) -> str:
+    """Search ALL of the stock driver at once, in well under a second, without waiting for Ghidra.
+
+    value: a constant "0x137004", a range "0x1000..0x10c0", a function name (its callers and who takes its address), or an
+    object field "ClockManager+0x1090": every access, including those through a pointer into the object that a caller
+    passes on, with the call chain; start there for "who writes this field?".
+    kind: read, write, lea, imm, call or jmp (how the value is used). mnemonic: prefix. pattern: regular expression on the
+    operands, e.g. "\\[rbx \\+ 0x40\\]". object_class: only accesses to that class. function: only in this function.
+    Results are static analysis of the driver file named in the reply; "?" = inferred class.
+    """
+    def run():
+        global _NV_SEARCH
+        if _NV_SEARCH is None:
+            _NV_SEARCH = driver_search.Index(NV_SEARCH_INDEX)
+        return driver_search.search(_NV_SEARCH, value, kind, mnemonic, pattern, object_class, function, offset, limit,
+                                    program=_LAST_PROGRAM)
+    try:
+        return await asyncio.to_thread(run)      # a sync tool would hold up every other client
+    except driver_search.SearchError as exc:
+        return f"error: {exc}"
 
 
 @mcp.tool()

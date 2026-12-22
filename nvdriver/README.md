@@ -85,6 +85,20 @@ exported control handler, the register aperture, a child pointer load or a
 caller, and no other site disagrees. `nv_decompile(detail="param_1")` shows the
 chain.
 
+`nv_search` searches the whole driver: a constant, a range, a function's callers,
+operand text, or an object field such as `ClockManager+0x1090`. For a field it
+also follows a pointer into the object (`lea rcx, [obj+0x1050]`) through calls
+and HAL slots, shows the chain, and lists what it could not follow. It reads
+only a second SQLite file, `GHIDRA_MCP_NV_SEARCH_INDEX` (default
+`~/.cache/ghidra-mcp-nvdriver/nv-instructions.sqlite`), never the backend, so
+it works during a long decompile and does not depend on the open program; each
+reply names its driver file. Build it after the receiver index (about a
+minute):
+
+```sh
+python3 nv_insn_index.py --vbios-lab "$GHIDRA_MCP_VBIOS_LAB_DIR" --receivers INDEX.sqlite --out NV-INSTRUCTIONS.sqlite
+```
+
 `nv_apply` defaults to `dry_run=true`; other runs write plate comments and
 append to `~/.local/state/ghidra-mcp-nvdriver/nv-apply.jsonl`
 (`GHIDRA_MCP_NV_APPLY_LEDGER`).

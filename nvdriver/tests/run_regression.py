@@ -111,7 +111,7 @@ def run(args):
         "JAVA_HOME": args.java_home,
         "GHIDRA_MCP_INSTANCE_NAME": "ghidra-mcp-nvdriver-test",
         "GHIDRA_MCP_PROJECTS_FILE": projects_file,
-        "GHIDRA_MCP_VBIOS_LAB_DIR": "",
+        "GHIDRA_MCP_VBIOS_LAB_DIR": "", "GHIDRA_MCP_NV_SEARCH_INDEX": os.path.join(work, "none"),
         "XDG_CONFIG_HOME": os.path.join(state, "config"), "XDG_CACHE_HOME": os.path.join(state, "cache"),
         "XDG_DATA_HOME": os.path.join(state, "data"),
         "JAVA_TOOL_OPTIONS": f"-Duser.home={os.path.join(state, 'home')} -Xmx2g",
@@ -329,13 +329,14 @@ def check_mcp(args):
                         names = {t.name for t in tools.tools}
                         result = await session.call_tool("list_functions", {"offset": 0, "limit": 5})
                         nv_result = await session.call_tool("nv_decompile", {"name": "call_method"})
-                        return names, result, nv_result
+                        found = await session.call_tool("nv_search", {"value": "0x470"})
+                        return names, result, nv_result, found
             except Exception:
                 await asyncio.sleep(2)
-        return None, None, None
+        return None, None, None, None
 
-    names, result, nv_result = asyncio.run(go())
-    nv_tools = {"nv_decompile", "nv_opacity", "nv_apply", "search_function_disassembly", "disassemble_range"}
+    names, result, nv_result, found = asyncio.run(go())
+    nv_tools = {"nv_decompile", "nv_opacity", "nv_search", "nv_apply", "search_function_disassembly", "disassemble_range"}
     check("MCP bridge lists tools", bool(names) and "run_script" in names and "resolve_call_site_context" in names and nv_tools <= names,
           str(sorted(names or []))[:300])
     text = "".join(getattr(c, "text", "") for c in (result.content if result else []))
@@ -343,6 +344,8 @@ def check_mcp(args):
     nv_text = "".join(getattr(c, "text", "") for c in (nv_result.content if nv_result else []))
     check("without vbios-lab, nv_decompile gives the plain decompile and the reason",
           "disabled" in nv_text and "call_method" in nv_text, nv_text[:300])
+    text = "".join(getattr(c, "text", "") for c in (found.content if found else []))
+    check("without an instruction index, nv_search says so", "driver-wide search is not available" in text, text[:300])
 
 
 def check_foreign_switch(args, srv):
