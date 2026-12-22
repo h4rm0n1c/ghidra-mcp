@@ -22,11 +22,12 @@ import requests
 
 MAX_JOBS = 64          # job records kept for status queries and reuse
 MAX_QUEUE = 32         # queued (not yet running) decompiles
+START_WAIT = 5.0       # how long a new request waits for its own result before it returns only a job ID
 WAIT_SECONDS = 60.0    # how long another call waits for running and queued decompiles
 
 
 class DecompileJobs:
-    def __init__(self, wait_seconds=WAIT_SECONDS):
+    def __init__(self, wait_seconds=WAIT_SECONDS, start_wait=0.0):
         self._cv = Condition()
         self._jobs = OrderedDict()   # job_id -> [key, target, queued_at, started_at, Future]
         self._by_key = {}            # key -> job_id whose result a new identical request may share
@@ -34,6 +35,7 @@ class DecompileJobs:
         self._active = None
         self._backend = None
         self._wait = wait_seconds
+        self._start_wait = start_wait
         self._worker = None
 
     @staticmethod
@@ -47,7 +49,7 @@ class DecompileJobs:
             if same in self._jobs:
                 fut = self._jobs[same][4]
                 if not fut.done() or "error" not in fut.result()[1]:
-                    return {"accepted": True, "shared": True, **self._snapshot(same)}
+                    return {"accepted": True, "shared": True, **self._finished_or_running(same)}
             if len(self._queue) >= MAX_QUEUE:
                 return {"accepted": False, "error": "decompile queue full (%d waiting)" % len(self._queue),
                         "queued": len(self._queue)}
@@ -60,7 +62,16 @@ class DecompileJobs:
             if self._worker is None:
                 self._worker = Thread(target=self._drain, daemon=True, name="ghidra-decompile")
                 self._worker.start()
-            return {"accepted": True, **self._snapshot(job_id)}
+            return {"accepted": True, **self._finished_or_running(job_id)}
+
+    def _finished_or_running(self, job_id):
+        """The snapshot, after up to start_wait seconds for the result. Called with the lock held."""
+        fut = self._jobs[job_id][4]
+        if self._start_wait:    # even a zero wait would release the lock
+            self._cv.wait_for(fut.done, self._start_wait)
+        if fut.done() and job_id not in self._jobs:     # trimmed while this call waited
+            return {"job_id": job_id, "status": "completed", "result": fut.result()[1]}
+        return self._snapshot(job_id)
 
     def _trim(self):
         while len(self._jobs) > MAX_JOBS:

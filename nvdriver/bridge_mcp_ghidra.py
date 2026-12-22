@@ -18,7 +18,7 @@ from urllib.parse import urljoin
 from mcp.server.fastmcp import FastMCP
 from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME, VBIOS_LAB_DIR
 from capability_catalog import catalog
-from decompile_jobs import DecompileJobs
+from decompile_jobs import START_WAIT, DecompileJobs
 import nv_analysis
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8082/"
@@ -26,7 +26,7 @@ DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8082/"
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP(INSTANCE_NAME)
-decompile_jobs = DecompileJobs()
+decompile_jobs = DecompileJobs(start_wait=START_WAIT)
 
 # Initialize ghidra_server_url with default value
 ghidra_server_url = DEFAULT_GHIDRA_SERVER
@@ -283,9 +283,10 @@ def promote_class_structure_fields(class_name: str, source_name: str,
 
 @mcp.tool()
 def decompile_function(name: str, offset: int = 0, limit: int = 0) -> dict:
-    """Start an exact-name decompile and return a job ID immediately.
+    """Start an exact-name decompile and return its result.
 
-    Retrieve output with get_decompile_job. Offset and limit select output
+    A decompile that takes more than about 5 seconds, or waits behind others, returns status queued or
+    running and a job ID; retrieve that one with get_decompile_job. Offset and limit select output
     lines; zero limit returns all lines. Requests are queued and run one at a
     time; each gets its own job ID (status queued, running, completed or failed),
     and an identical request shares the existing job or its cached result.
@@ -454,9 +455,10 @@ def list_functions() -> dict:
 
 @mcp.tool()
 def decompile_function_by_address(address: str, offset: int = 0, limit: int = 0) -> dict:
-    """Start a decompile by address and return a job ID immediately.
+    """Start a decompile by address and return its result.
 
-    Retrieve output with get_decompile_job. Offset and limit select output
+    A decompile that takes more than about 5 seconds, or waits behind others, returns status queued or
+    running and a job ID; retrieve that one with get_decompile_job. Offset and limit select output
     lines; zero limit returns all lines. Requests are queued and run one at a
     time; each gets its own job ID (status queued, running, completed or failed),
     and an identical request shares the existing job or its cached result.

@@ -54,6 +54,8 @@ class DecompileJobsTests(unittest.TestCase):
     def tearDown(self):
         for _ in range(16):
             self.fake.gate.release()
+        # A job still queued here would call the next test's fake backend and count as a second running job.
+        self.assertTrue(wait_for(lambda: self.jobs._worker is None))
         self.patch.stop()
 
     def test_requests_queue_with_their_own_ids_and_run_one_at_a_time(self):
@@ -104,6 +106,37 @@ class DecompileJobsTests(unittest.TestCase):
     def test_idle_status_and_unknown_job(self):
         self.assertEqual(self.jobs.status(), {"status": "idle", "queued": 0})
         self.assertEqual(self.jobs.status("nope")["status"], "unknown")
+
+
+class StartWait(unittest.TestCase):
+    def test_fast_result_comes_back_with_the_request_and_slow_one_as_a_job(self):
+        be = FakeBackend()
+        with mock.patch.object(decompile_jobs.requests, "get", be.get):
+            jobs = decompile_jobs.DecompileJobs(start_wait=3.0)
+            be.gate.release()
+            r = jobs.start("http://x/", {"name": "a"}, 0, 0)
+            self.assertEqual((r["status"], r["result"]["decompiled"]), ("completed", "fn a"))
+            jobs._start_wait = 0.05
+            r = jobs.start("http://x/", {"name": "b"}, 0, 0)
+            self.assertIn(r["status"], ("queued", "running"))
+            self.assertIsNone(r["result"])
+            be.gate.release()
+            self.assertTrue(wait_for(lambda: jobs.status(r["job_id"])["status"] == "completed"))
+
+    def test_the_wait_does_not_hold_up_status_calls(self):
+        be = FakeBackend()
+        with mock.patch.object(decompile_jobs.requests, "get", be.get):
+            jobs = decompile_jobs.DecompileJobs(start_wait=3.0)
+            got = {}
+            t = threading.Thread(target=lambda: got.update(jobs.start("http://x/", {"name": "a"}, 0, 0)))
+            t.start()
+            self.assertTrue(wait_for(lambda: be.calls))
+            t0 = time.monotonic()
+            self.assertEqual(jobs.status()["status"], "running")
+            self.assertLess(time.monotonic() - t0, 1.0)
+            be.gate.release()
+            t.join(5)
+            self.assertEqual(got["status"], "completed")
 
 
 if __name__ == "__main__":
