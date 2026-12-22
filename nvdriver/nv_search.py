@@ -201,6 +201,8 @@ class Request:
                 args += [mnemonic.lower().replace("%", "") + "%"] if mnemonic else []
         found = self.rows(f"SELECT DISTINCT insn.at, insn.func FROM {joins} WHERE {' AND '.join(where)} ORDER BY insn.at", *args)
         out = [f"{len(found)} instructions in {len({f for _a, f in found})} functions; {self.index.about(self.other)}"]
+        if value and not re.match(r"[0-9]", value):
+            out.append("From code only: references from data tables (HAL tables, vtables) are not indexed.")
         last, size = None, 0
         shown = 0
         for at, func in found[offset:offset + limit]:
@@ -279,6 +281,7 @@ class Request:
                     + (f" {dropped} calls lie beyond depth {depth} and were not followed." if dropped else ""))
         tail.append(f"Object not known: {len(unknown)} more accesses at +{off:#x} in {len({f for _a, f in unknown})} functions; most use "
                     f"other objects. List them with value=\"{off:#x}\".")
+        tail.append("Not covered at all: pointers passed on the stack, and copies through memcpy-like helpers. No hit is not proof.")
         tail.append('"?" = class or call target inferred; "on some path" = the register can also hold another value.')
         everything = (["Direct"] + lines if lines else []) + (["Through a pointer"] + body if body else [])
         page, size = [], 0

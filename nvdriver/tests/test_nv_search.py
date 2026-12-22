@@ -108,6 +108,7 @@ class SearchTests(unittest.TestCase):
         self.assertIn("a pointer 0x40 before the field is stored", text)
         self.assertRegex(text, r"unknown 0x\w+  call rax: argument 3 points 0x40 before the field, call target not known")
         self.assertIn("Object not known: 1 more accesses at +0x1090 in 1 functions", text)
+        self.assertIn("Not covered at all: pointers passed on the stack", text)
 
     def test_depth_limit_is_reported(self):
         text = self.find("Clock+0x1090", kind="read", depth=1)

@@ -38,7 +38,7 @@ READ_ONLY_TOOLS = frozenset("""
     list_methods list_classes list_class_methods propose_struct_fields class_structure_diagnostic decompile_function
     list_segments list_imports list_exports list_namespaces list_data_items search_functions_by_name
     list_committed_variables get_function_by_address get_current_address get_current_function list_functions
-    decompile_function_by_address get_decompile_job nv_decompile nv_opacity disassemble_function
+    decompile_function_by_address get_decompile_job nv_decompile nv_opacity nv_search disassemble_function
     search_function_disassembly disassemble_range get_xrefs_to get_xrefs_from find_next_symbol find_address_references
     get_function_xrefs list_callees get_function_callers get_function_call_graph get_struct_layout
     get_instruction_facts get_function_exact_facts get_address_exact_facts get_type_exact_facts get_exact_neighborhood

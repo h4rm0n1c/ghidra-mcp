@@ -20,6 +20,7 @@ mcp_url=http://127.0.0.1:$bridge_port
 export GHIDRA_INSTALL_DIR=${GHIDRA_INSTALL_DIR:-/opt/ghidra_12.1_PUBLIC}
 export GHIDRA_MCP_INSTANCE_NAME=ghidra-mcp-nvdriver-ro
 export GHIDRA_MCP_NV_INDEX=${GHIDRA_MCP_NV_INDEX:-$case_dir/state/nv-receivers.sqlite}
+export GHIDRA_MCP_NV_SEARCH_INDEX=${GHIDRA_MCP_NV_SEARCH_INDEX:-$case_dir/state/nv-instructions.sqlite}
 export GHIDRA_MCP_PROJECTS_FILE=$runtime/projects.json
 export XDG_CONFIG_HOME=$state/config XDG_CACHE_HOME=$state/cache XDG_DATA_HOME=$state/data
 export JAVA_TOOL_OPTIONS="-Duser.home=$state/home -XX:ActiveProcessorCount=4 -Xmx8g"
