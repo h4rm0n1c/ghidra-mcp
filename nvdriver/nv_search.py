@@ -154,7 +154,7 @@ class Request:
         out = []
         for cls, slot in self.rows("SELECT DISTINCT class, slot FROM hal WHERE func=? ORDER BY class, slot", name)[:4]:
             calls = self.rows("SELECT func, at, sure FROM icall WHERE class=? AND slot=? ORDER BY at", cls, slot)
-            out.append(f"Through {cls} HAL slot {slot:#x}, {len(calls)} calls (on chips where the slot holds {name}):")
+            out.append(f"Through {cls} HAL slot {slot:#x}, {len(calls)} known call{'' if len(calls) == 1 else 's'} (on chips where the slot holds {name}):")
             out += [f"  {func} {at:#x}{'' if sure else ' ?'}" for func, at, sure in calls[:20]]
             out += [f"  ... {len(calls) - 20} more"] if len(calls) > 20 else []
             unknown, = self.rows("SELECT COUNT(*) FROM icall WHERE class IS NULL AND slot=?", slot)[0]

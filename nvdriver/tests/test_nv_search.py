@@ -145,7 +145,7 @@ class SearchTests(unittest.TestCase):
 
     def test_function_name_gives_calls_through_its_hal_slot(self):
         text = self.find("hal_a")
-        self.assertIn("Clock HAL slot 0x228, 2 calls", text)
+        self.assertIn("Clock HAL slot 0x228, 2 known calls", text)
         self.assertIn("  direct 0x4000\n  virtual 0x5000 ?\n  1 more calls use slot 0x228", text)
         self.assertNotIn("0x7000", text)
         self.assertNotIn("HAL slot", self.find("write"))
