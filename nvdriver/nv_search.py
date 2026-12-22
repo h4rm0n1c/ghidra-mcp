@@ -180,7 +180,10 @@ class Request:
     # Paths up
 
     def edges(self, name):
-        """[(caller, call address, candidate?, chips or None, text)]: direct calls, then calls through HAL slots."""
+        """([(caller, call address, candidate?, chips or None, text)], calls of the same slots on unknown objects, chips).
+
+        Direct calls, then calls through HAL slots. The last item is the set of chips whose HAL tables hold the function.
+        """
         start = self.function(name)[2]
         out = [(func, at, False, None, "") for func, at in self.rows(
             "SELECT func.name, insn.at FROM val JOIN insn ON insn.at=val.at JOIN func ON func.id=insn.func "
@@ -194,14 +197,14 @@ class Request:
                 candidate = not (sure and self.index.forms.get(cls) == "verified")
                 out.append((func, at, candidate, frozenset(chips), f"{cls} HAL {slot:+#x}"))
             unknown += self.rows("SELECT COUNT(*) FROM icall WHERE class IS NULL AND slot=?", slot)[0][0]
-        return out, unknown
+        return out, unknown, frozenset().union(*slots.values())
 
     def callers(self, name, depth, offset, limit):
         """Every entry point that reaches a function, one path each: the one with the fewest candidate steps, then the shortest."""
         name = self.function(name)[1]
         every = frozenset(self.index.chips)
         queue, serial = [(0, 0, 0, name, every, None)], 0
-        seen, entries, hubs, deep, loose = collections.defaultdict(set), {}, {}, set(), {}
+        seen, entries, hubs, deep, loose, absent = collections.defaultdict(set), {}, {}, set(), {}, set()
         done = 0
         while queue and done < MAX_NODES:
             guesses, steps, _n, func, chips, path = heapq.heappop(queue)
@@ -210,7 +213,7 @@ class Request:
                 continue
             seen[func] |= chips
             done += 1
-            edges, unknown = self.edges(func)
+            edges, unknown, installed = self.edges(func)
             if unknown and first:
                 loose[func] = unknown
             reasons = self.held(func)
@@ -219,14 +222,21 @@ class Request:
             if not re.fullmatch(r"_nv\d+rm", func):
                 why = "named symbol" + (", " + why if why else "")
             up = [e for e in edges if e[3] is None or e[3] & chips]
-            if not up and not why:
-                slot = self.binding(func)
-                taken = self.rows("SELECT DISTINCT func.name FROM val JOIN insn ON insn.at=val.at JOIN func ON func.id=insn.func "
-                                  "WHERE value=? AND kind!='call' LIMIT 3", self.function(func)[2]) if not slot else []
-                why = f"{slot.strip(' []')}, no call on a known object" if slot else \
+            # chips on which nothing known calls it: on those it is an end of the path, whatever other chips do
+            blind = frozenset() if any(e[3] is None for e in edges) else \
+                (chips & installed if installed else chips).difference(*(e[3] for e in up))
+            if installed and not up and not blind:
+                absent.add(func)
+            end = chips
+            if blind and not why:
+                end = blind
+                taken = [] if installed else self.rows(
+                    "SELECT DISTINCT func.name FROM val JOIN insn ON insn.at=val.at JOIN func ON func.id=insn.func "
+                    "WHERE value=? AND kind!='call' LIMIT 3", self.function(func)[2])
+                why = f"{self.binding(func).strip(' []')}, no call on a known object" if installed else \
                     f"address taken by {', '.join(t for t, in taken)}" if taken else "no caller found"
-            if why and first:
-                entries[func] = (guesses, steps, why, chips, path)
+            if why and func not in entries:
+                entries[func] = (guesses, steps, why, end, path)
             if len({e[0] for e in up}) > MAX_FAN and func != name:
                 hubs[func] = len({e[0] for e in up})
                 continue
@@ -265,6 +275,8 @@ class Request:
         if loose:
             near = ", ".join(f"{f} {n}" for f, n in list(loose.items())[:6])
             out.append(f"NOT followed: calls through the same slot number on an object of unknown class ({near}{' ...' if len(loose) > 6 else ''}).")
+        if absent:
+            out.append(f"Left out, {len(absent)}: functions that call on, but are in HAL tables of other chips only.")
         if hubs:
             out.append("Common helpers, path stops: " + ", ".join(f"{f} ({n} callers)" for f, n in list(hubs.items())[:8]) + (" ..." if len(hubs) > 8 else ""))
         if deep:

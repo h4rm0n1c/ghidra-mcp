@@ -1,11 +1,13 @@
 """Serve the nvdriver bridge over Streamable HTTP and legacy SSE."""
 
 import argparse
+import logging
 
 import uvicorn
 
 import bridge_mcp_ghidra as bridge
 from read_only import restrict
+import worker_guard
 
 
 def main():
@@ -21,6 +23,8 @@ def main():
         bridge.decompile_jobs.busy = lambda: None   # the read-only backend answers while it decompiles
     app = bridge.mcp.streamable_http_app()
     app.routes.extend(bridge.mcp.sse_app().routes)
+    if worker_guard.enabled():
+        app = worker_guard.asgi(app, args.port, logging.getLogger("uvicorn.error").warning)
     uvicorn.run(app, host="127.0.0.1", port=args.port)
 
 

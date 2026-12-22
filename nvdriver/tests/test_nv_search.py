@@ -162,6 +162,27 @@ class SearchTests(unittest.TestCase):
         with self.assertRaisesRegex(nv_search.SearchError, "needs value=FUNCTION"):
             self.find("deep", kind="callers", function="take")
 
+    def test_callers_agree_with_a_walk_for_each_chip(self):
+        """Independent of callers(): plain reachability on one chip at a time, then the union."""
+        with self.index.open() as q:
+            for (name,) in q.rows("SELECT name FROM func WHERE name!=''"):
+                want = set()
+                for chip in self.index.chips:
+                    todo, seen = [name], set()
+                    while todo:
+                        func = todo.pop()
+                        if func in seen:
+                            continue
+                        seen.add(func)
+                        edges, _unknown, installed = q.edges(func)
+                        up = [e for e in edges if e[3] is None or chip in e[3]]
+                        if q.held(func) or not func.startswith("_nv") or not up and (not installed or chip in installed):
+                            want.add(func)
+                        todo += [e[0] for e in up]
+                text = self.find(name, kind="callers", limit=200)
+                got = {line.split("] ", 1)[1].split()[0] for line in text.split("\n") if line.startswith(("static  [", "candidate  ["))}
+                self.assertEqual(want, got, name)
+
     def test_function_name_gives_the_tables_that_hold_it(self):
         self.assertIn("In data tables, 1: RM control 0x20800123", self.find("take"))
         self.assertIn("In data tables, 1: table vtable+0x8", self.find("store"))

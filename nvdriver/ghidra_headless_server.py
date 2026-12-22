@@ -28,6 +28,7 @@ from urllib.parse import urlparse, parse_qs
 import jpype
 from instance_config import DEFAULT_CATEGORY, DEFAULT_PROGRAM_PATH, PROJECT_DIR, PROJECT_NAME, PROJECTS_FILE
 from read_only import GET_ENDPOINTS, POST_ENDPOINTS, ReadOnlyError
+import worker_guard
 
 HAS_GHIDRA = False
 try:
@@ -8740,6 +8741,12 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
         self._guard(POST_ENDPOINTS, self._post)
 
     def _guard(self, allowed, answer):
+        if worker_guard.enabled():
+            job = worker_guard.job_of(self.client_address[1], self.server.server_address[1])
+            if job:
+                logger.warning("refused %s %s from csa job %s", self.command, self.path[:200], job)
+                self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1 << 20))
+                return self._send_error(worker_guard.refusal(job), 403)
         if not self.api._read_only:
             return answer()
         path = urlparse(self.path).path.strip("/")
