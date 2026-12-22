@@ -153,11 +153,11 @@ class SearchTests(unittest.TestCase):
 
     def test_paths_up_end_at_a_control_and_mark_candidate_steps(self):
         text = self.find("deep", kind="callers")
-        self.assertIn(f"static  [RM control 0x20800123] take {self.starts['take'] + 0xf:#x} -> write ", text)
-        self.assertTrue(text.split("\n")[1].endswith(" -> deep"))
+        self.assertIn(f"static  [named symbol, RM control 0x20800123] take {self.starts['take'] + 0xf:#x} -> write ", text)
+        self.assertRegex(text, r"\[named symbol\] write 0x[0-9a-f]+ -> deep\n")
         text = self.find("hal_a", kind="callers")
-        self.assertIn("static  [no caller found] direct 0x4000 (Clock HAL +0x228) -> hal_a  on GM107,GV100 only", text)
-        self.assertIn("candidate  [no caller found] virtual 0x5000 (Clock HAL +0x228?) -> hal_a", text)
+        self.assertIn("static  [named symbol] direct 0x4000 (Clock HAL +0x228) -> hal_a", text)
+        self.assertIn("candidate  [named symbol] virtual 0x5000 (Clock HAL +0x228?) -> hal_a", text)
         self.assertIn("NOT followed: calls through the same slot number on an object of unknown class (hal_a 1)", text)
         with self.assertRaisesRegex(nv_search.SearchError, "needs value=FUNCTION"):
             self.find("deep", kind="callers", function="take")

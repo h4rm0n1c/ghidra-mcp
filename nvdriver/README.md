@@ -86,13 +86,18 @@ caller, and no other site disagrees. `nv_decompile(detail="param_1")` shows the
 chain.
 
 `nv_search` searches the whole driver: a constant, a range, a function's callers,
-operand text, or an object field such as `ClockManager+0x1090`. For a field it
+operand text, the data tables that hold a function, or an object field such as `ClockManager+0x1090`. For a field it
 also follows a pointer into the object (`lea rcx, [obj+0x1050]`) through calls
 and HAL slots, shows the chain, and lists what it could not follow. It reads
 only a second SQLite file, `GHIDRA_MCP_NV_SEARCH_INDEX` (default
 `~/.cache/ghidra-mcp-nvdriver/nv-instructions.sqlite`), never the backend, so
 it works during a long decompile and does not depend on the open program; each
-reply names its driver file. Build it after the receiver index (about a
+reply names its driver file. With
+`kind="callers"` it goes up from a function to every entry point (RM control,
+named symbol, table) and gives one path each. `static` means that each call is
+in the code with a known target; `candidate` means that a class was inferred on
+the way; neither shows that a call runs. RM control ids below 0x10000 are shown
+as table entries only. Build it after the receiver index (about a
 minute):
 
 ```sh

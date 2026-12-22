@@ -146,11 +146,19 @@ class Request:
         if not slots:
             return ""
         (cls, slot), chips = next(iter(slots.items()))
-        order = [c for c in self.index.chips if c in chips]
-        run = self.index.chips.index(order[-1]) - self.index.chips.index(order[0]) + 1 == len(order)
-        shown = order[0] if len(order) == 1 else f"{order[0]}-{order[-1]}" if run else ",".join(order)
         more = f", {len(slots) - 1} more slots" if len(slots) > 1 else ""
-        return f" [{cls} HAL {slot:+#x}: {shown}{more}]"
+        return f" [{cls} HAL {slot:+#x}: {self.chips(chips)}{more}]"
+
+    def chips(self, chips):
+        """'GM107-GM200,GP102': runs in the order of the HAL tables."""
+        runs, name = [], self.index.chips
+        for i, chip in enumerate(name):
+            if chip in chips:
+                if runs and runs[-1][1] == i - 1:
+                    runs[-1][1] = i
+                else:
+                    runs.append([i, i])
+        return ",".join(name[a] if a == b else f"{name[a]}-{name[b]}" for a, b in runs)
 
     def slot_callers(self, name):
         """Calls through the HAL slots that hold this function, on an object that has the class of the slot."""
@@ -215,7 +223,7 @@ class Request:
                 slot = self.binding(func)
                 taken = self.rows("SELECT DISTINCT func.name FROM val JOIN insn ON insn.at=val.at JOIN func ON func.id=insn.func "
                                   "WHERE value=? AND kind!='call' LIMIT 3", self.function(func)[2]) if not slot else []
-                why = f"only through{slot}, no call on a known object" if slot else \
+                why = f"{slot.strip(' []')}, no call on a known object" if slot else \
                     f"address taken by {', '.join(t for t, in taken)}" if taken else "no caller found"
             if why and first:
                 entries[func] = (guesses, steps, why, chips, path)
@@ -230,16 +238,21 @@ class Request:
                 both = chips & on if on else chips
                 if not both <= seen.get(caller, set()):
                     heapq.heappush(queue, (guesses + candidate, steps + 1, serial, caller, both, (caller, at, candidate, text, path)))
-        ranked = sorted(entries.items(), key=lambda e: (e[1][0], e[1][1], e[0]))
+        named = lambda why: 0 if why.startswith(("RM", "named")) else 1 if why.startswith("table") else 2
+        ranked = sorted(entries.items(), key=lambda e: (e[1][0], named(e[1][2]), e[1][1], e[0]))
         sound = sum(1 for _f, e in ranked if not e[0])
-        lines = []
+        lines, printed = [], set()
         for func, (guesses, _steps, why, chips, path) in ranked[offset:offset + limit]:
             text = []
             while path:
+                if id(path) in printed and path[4]:
+                    text.append(f"{path[0]} ...")          # an earlier line has the rest of this path
+                    break
+                printed.add(id(path))
                 caller, at, candidate, how, path = path
                 text.append(f"{caller} {at:#x}" + (f" ({how}{'?' if candidate else ''})" if how else ""))
-            line = f"{'candidate' if guesses else 'static'}  [{why}] " + " -> ".join(text + [name])
-            lines.append(line + ("" if chips == every else f"  on {','.join(c for c in self.index.chips if c in chips)} only"))
+            line = f"{'candidate' if guesses else 'static'}  [{why}] " + " -> ".join(text if path else text + [name])
+            lines.append(line + ("" if chips == every else f"  (only {self.chips(chips)})"))
             if sum(map(len, lines)) > MAX_CHARS:
                 lines.pop()
                 break
@@ -248,7 +261,7 @@ class Request:
         if offset + len(lines) < len(ranked):
             out.append(f"{len(ranked) - offset - len(lines)} more: offset={offset + len(lines)}")
         out.append("static = each call is in the code and its target is known. candidate = the class of an object was inferred. "
-                   "Neither shows that a call runs, or when. One path per entry point; others can exist.")
+                   "Neither shows that a call runs, or when. One path per entry point; others can exist. '...' = as in an earlier line.")
         if loose:
             near = ", ".join(f"{f} {n}" for f, n in list(loose.items())[:6])
             out.append(f"NOT followed: calls through the same slot number on an object of unknown class ({near}{' ...' if len(loose) > 6 else ''}).")
