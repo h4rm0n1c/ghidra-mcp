@@ -199,3 +199,13 @@ makes read-only calls, stops it and compares the project file hashes.
 
 Results on 2026-12-10: 26/26 pass. The baseline (07e6dfe) passes 13/26; the
 architecture, read-only script and unchanged-on-restart checks fail there.
+
+## Read-only instance for workers
+
+`ghidra-mcp-nvdriver-ro.ctl start` runs a second backend and bridge (ports 8090 and 8091) beside the administrative
+pair, on the same project. It needs `bwrap`, and its code in `$NVDRIVER_RE_DIR/runtime-ro` with a `projects.json`.
+`read_only.py` lists what it offers and why some harmless-sounding tools are left out; everything else is refused, on
+the backend port as well. The program is an immutable copy, so requests run in parallel. Changes that the
+administrative server saves appear on the next call; unsaved ones do not.
+
+It does not protect the administrative ports: a process of the same user that connects to 8086 or 8087 can write.

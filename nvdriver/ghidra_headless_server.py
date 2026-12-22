@@ -20,10 +20,14 @@ import re
 import signal
 import sys
 import traceback
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import threading
+import time
+from contextlib import contextmanager
+from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import jpype
 from instance_config import DEFAULT_CATEGORY, DEFAULT_PROGRAM_PATH, PROJECT_DIR, PROJECT_NAME, PROJECTS_FILE
+from read_only import GET_ENDPOINTS, POST_ENDPOINTS, ReadOnlyError
 
 HAS_GHIDRA = False
 try:
@@ -59,6 +63,39 @@ def _init_java_classes():
     SymbolType = jpype.JClass('ghidra.program.model.symbol.SymbolType')
     Function = jpype.JClass('ghidra.program.model.listing.Function')
 
+class ReadOnlyProject:
+    """A project opened without write access: Ghidra takes no lock on it, so the administrative server can have it open
+    for writing at the same time, and refuses to store anything through it."""
+
+    def __init__(self, directory, name):
+        locator = jpype.JClass("ghidra.framework.model.ProjectLocator")(directory, name)
+        if not locator.exists():
+            raise RuntimeError(f"No project {name} in {directory}")
+        self._rep = str(locator.getProjectDir())
+        self._data = jpype.JClass("ghidra.framework.data.DefaultProjectData")(locator, False, False)
+
+    def getProjectData(self):
+        return self._data
+
+    def getName(self):
+        return self._data.getProjectLocator().getName()
+
+    def saved_state(self):
+        """Changes when the administrative server saves: a save writes a new database file."""
+        found = []
+        for root, _dirs, files in os.walk(os.path.join(self._rep, "idata")):
+            for name in files:
+                if name.endswith(".gbf"):
+                    try:
+                        found.append((os.path.join(root, name), os.stat(os.path.join(root, name)).st_mtime_ns))
+                    except FileNotFoundError:
+                        pass
+        return sorted(found)
+
+    def close(self):
+        self._data.close()
+
+
 class GhidraAPI:
     """Bridges PyGhidra calls to GhidraMCP's JSON HTTP response format."""
 
@@ -70,8 +107,13 @@ class GhidraAPI:
     # main()'s shutdown path (which always saves once more regardless of
     # this counter, so a clean stop/restart never loses the last batch).
     _AUTO_SAVE_INTERVAL = 10
+    _BATCH_SECONDS = 25
 
-    def __init__(self):
+    def __init__(self, read_only=False):
+        self._read_only = read_only
+        self._readers = 0
+        self._gate = threading.Condition()
+        self._saved_state = None
         self._project = None
         self._program = None
         self._flat = None
@@ -98,6 +140,43 @@ class GhidraAPI:
             raise RuntimeError("No flat API")
         return self._flat
 
+    @contextmanager
+    def reading(self):
+        """Read-only mode, around each request: open the latest saved program first if there is a newer one, and
+        never while another request uses the present one."""
+        with self._gate:
+            state = self._project.saved_state()
+            if state and state != self._saved_state:
+                # After 10 s of a long decompile, answer from the present (complete) program; the next call tries again.
+                idle = self._gate.wait_for(lambda: self._readers == 0, timeout=10)
+                state = self._project.saved_state()
+                if idle and state != self._saved_state:
+                    self._reopen(state)
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._readers -= 1
+                self._gate.notify_all()
+
+    def _reopen(self, state):
+        before, path = dict(self.__dict__), self._current_program_path
+        entry = self._active_entry()
+        try:
+            self._project = ReadOnlyProject(entry["dir"], entry["name"])
+            self._program = None                    # switch_program would release it; it is needed if this fails
+            self.switch_program(path)
+        except Exception:
+            # For example a save in progress. Keep the open one, which is complete, and try again next time.
+            logger.exception("Could not open the newer database; the previous one stays in use")
+            self.__dict__.update(before)
+            return
+        self._saved_state = state
+        self._projects[self._project_key] = self._project
+        before["_program"].release(before["_program_consumer"])
+        before["_project"].close()
+
     def set_project(self, project):
         self._project = project
 
@@ -115,7 +194,10 @@ class GhidraAPI:
             raise RuntimeError(f"Program not found in project: {program_path}")
 
         consumer = JObjectClass()
-        program = df.getDomainObject(consumer, True, False, ConsoleTaskMonitor())
+        if self._read_only:
+            program = df.getImmutableDomainObject(consumer, -1, ConsoleTaskMonitor())   # -1: DEFAULT_VERSION
+        else:
+            program = df.getDomainObject(consumer, True, False, ConsoleTaskMonitor())
         self._program = program
         self._program_consumer = consumer
         self._current_program_path = program_path
@@ -196,6 +278,10 @@ class GhidraAPI:
         if key in self._projects:
             return self._projects[key]
         entry = self._project_entry(key)
+        if self._read_only:
+            self._projects[key] = project = ReadOnlyProject(entry["dir"], entry["name"])
+            self._saved_state = project.saved_state()
+            return project
         if entry.get("create"):
             os.makedirs(entry["dir"], exist_ok=True)
         project = pyghidra.open_project(entry["dir"], entry["name"],
@@ -212,7 +298,7 @@ class GhidraAPI:
         # version even when nothing changed, so an unconditional save would
         # rewrite a read-only project on every restart or program switch.
         try:
-            if self._program.isChanged():
+            if self._program.isChanged() and not self._read_only:
                 self._do_save()
             else:
                 logger.info("Program unchanged; release without save")
@@ -1711,7 +1797,8 @@ class GhidraAPI:
                                      for source, target in sorted(edges)]})
 
     def batch_decompile(self, addresses):
-        """Decompile up to 20 functions with one decompiler session."""
+        """Decompile up to 20 functions with one decompiler session, within _BATCH_SECONDS: a client gives up after
+        30 seconds, and the rest of the batch would only hold up the others."""
         if not isinstance(addresses, list) or not addresses:
             return json.dumps({"error": "addresses must be a non-empty JSON list"})
         if len(addresses) > 20:
@@ -1722,12 +1809,18 @@ class GhidraAPI:
         decomp.openProgram(self.program)
         results = []
         try:
+            deadline = time.monotonic() + self._BATCH_SECONDS
             for address_str in addresses:
                 try:
                     fn = self._function_for_address(address_str)
-                    res = decomp.decompileFunction(fn, 0, ConsoleTaskMonitor())
+                    left = int(deadline - time.monotonic())
+                    res = decomp.decompileFunction(fn, left, ConsoleTaskMonitor()) if left > 0 else None
                     dec = res.getDecompiledFunction() if res else None
-                    if dec is None:
+                    if dec is None and time.monotonic() > deadline - 1:
+                        results.append({"address": address_str, "name": fn.getName(), "not_done": True,
+                                        "error": f"not finished within the batch's {self._BATCH_SECONDS} s; "
+                                                 "use decompile_function, which has no limit"})
+                    elif dec is None:
                         results.append({"address": address_str, "error": "Decompilation failed"})
                     else:
                         results.append({"address": str(fn.getEntryPoint()), "name": fn.getName(),
@@ -5081,9 +5174,14 @@ class GhidraAPI:
 
     # ── Write operations ──────────────────────────────────────────
 
+    def _refuse_if_read_only(self, description):
+        if self._read_only:
+            raise ReadOnlyError(f"read-only server: {description} changes the program and was refused")
+
     def _with_rollback(self, description, fn):
         """Run fn inside a transaction that is always rolled back: no change it makes is kept,
         and it is not counted as a write (so it never triggers an auto-save)."""
+        self._refuse_if_read_only(description)
         tx_id = self._program.startTransaction(description)
         try:
             return fn()
@@ -5095,6 +5193,7 @@ class GhidraAPI:
         a JSON string. Auto-saves every _AUTO_SAVE_INTERVAL successful writes
         (hardcoded — see class docstring comment) so work isn't silently lost
         if the server restarts before anyone thinks to call save()."""
+        self._refuse_if_read_only(description)
         tx_id = self._program.startTransaction(description)
         try:
             result = fn()
@@ -5127,6 +5226,7 @@ class GhidraAPI:
         return result
 
     def _do_save(self):
+        self._refuse_if_read_only("save")
         ConsoleTaskMonitor = jpype.JClass('ghidra.util.task.ConsoleTaskMonitor')
         mon = ConsoleTaskMonitor()
         df = self._program.getDomainFile()
@@ -8633,6 +8733,22 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
         return vals[0]
 
     def do_GET(self):
+        self._guard(GET_ENDPOINTS, self._get)
+
+    def do_POST(self):
+        self._guard(POST_ENDPOINTS, self._post)
+
+    def _guard(self, allowed, answer):
+        if not self.api._read_only:
+            return answer()
+        path = urlparse(self.path).path.strip("/")
+        if path not in allowed:
+            self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1 << 20))   # or the reply can be lost
+            return self._send_error(f"read-only server: {self.command} /{path} is not offered here", 403)
+        with self.api.reading():
+            answer()
+
+    def _get(self):
         parsed = urlparse(self.path)
         path = parsed.path.strip("/")
         qs = parse_qs(parsed.query)
@@ -9124,7 +9240,7 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
-    def do_POST(self):
+    def _post(self):
         path = urlparse(self.path).path.strip("/")
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length).decode("utf-8") if content_length else "{}"
@@ -9344,6 +9460,8 @@ def main():
     parser.add_argument("--program-path", default=DEFAULT_PROGRAM_PATH)
     parser.add_argument("--create-project", action=argparse.BooleanOptionalAction,
                         default=True, help="Create the configured project when it does not exist")
+    parser.add_argument("--read-only", action="store_true",
+                        help="Offer the reading endpoints of read_only.py only, on a project opened without its lock")
     args = parser.parse_args()
 
     if not HAS_GHIDRA:
@@ -9374,13 +9492,14 @@ def main():
             "dir": args.project_dir, "name": args.project_name,
             "create": args.create_project, "description": "from the command line"}
 
-    api = GhidraAPI()
+    api = GhidraAPI(read_only=args.read_only)
     api.set_registry(registry)
     api.switch_project(start_key, args.program_path)
     logger.info("Project %s active, program %s", start_key, api._current_program_path)
 
     GhidraRequestHandler.api = api
-    server = HTTPServer(("127.0.0.1", args.port), GhidraRequestHandler)
+    # An immutable program can be read by several requests at once; a writable one is used by one at a time.
+    server = (ThreadingHTTPServer if args.read_only else HTTPServer)(("127.0.0.1", args.port), GhidraRequestHandler)
     logger.info("Ghidra server running on http://127.0.0.1:%d", args.port)
     logger.info("Available endpoints: /methods, /list_functions, /decompile_function, /strings, /xrefs_to, ...")
     logger.info("Available programs: %s", api.list_programs())
