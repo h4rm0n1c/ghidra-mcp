@@ -70,6 +70,8 @@ def safe_post(endpoint: str, data: dict | str, timeout: int = 30) -> str:
             return f"Error {response.status_code}: {response.text.strip()}"
     except Exception as e:
         return f"Request failed: {str(e)}"
+    finally:
+        _forget_program()
 
 def safe_post_json(endpoint: str, data: dict) -> str:
     """POST with JSON body instead of form-encoded."""
@@ -86,6 +88,8 @@ def safe_post_json(endpoint: str, data: dict) -> str:
             return f"Error {response.status_code}: {response.text.strip()}"
     except Exception as e:
         return f"Request failed: {str(e)}"
+    finally:
+        _forget_program()
 
 
 def safe_post_json_result(endpoint: str, data: dict) -> dict:
@@ -479,12 +483,34 @@ def get_decompile_job(job_id: str | None = None) -> dict:
 
 
 _NV_KNOWLEDGE = None
+_PROGRAM_SHA256 = None
+
+
+def _forget_program():
+    """After a POST another program may be active."""
+    global _PROGRAM_SHA256
+    _PROGRAM_SHA256 = None
+
+
+def _program_sha256() -> str:
+    """SHA-256 of the file the active program was imported from."""
+    global _PROGRAM_SHA256
+    if _PROGRAM_SHA256 is None:
+        reply = safe_get_json("list_programs")
+        active = [p for p in reply.get("programs", []) if p.get("active")]
+        if not active:
+            raise RuntimeError("NVIDIA names are not used: the open program could not be identified "
+                               f"({reply.get('error', 'no active program')})")
+        _PROGRAM_SHA256 = active[0].get("sha256", "")
+    return _PROGRAM_SHA256
 
 
 def _nv_knowledge():
+    """The NVIDIA names, only when the open program is the driver file that they were taken from."""
     global _NV_KNOWLEDGE
     if _NV_KNOWLEDGE is None:
         _NV_KNOWLEDGE = nv_analysis.Knowledge(VBIOS_LAB_DIR, NV_INDEX)
+    _NV_KNOWLEDGE.check_program(_program_sha256())
     return _NV_KNOWLEDGE
 
 

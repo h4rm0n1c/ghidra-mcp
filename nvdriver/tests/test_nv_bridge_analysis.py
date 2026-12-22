@@ -94,6 +94,33 @@ class NvBridgeTests(unittest.TestCase):
         self.assertTrue(text.startswith("int f(void)\n\n{\n}\n"))
         self.assertIn("GHIDRA_MCP_VBIOS_LAB_DIR is not set", text)
 
+    def test_names_are_only_used_on_the_driver_file_of_the_index(self):
+        knowledge = bridge.nv_analysis.Knowledge.__new__(bridge.nv_analysis.Knowledge)
+        knowledge.meta = {"object_sha256": "aa" * 32}
+        raw = {"name": "f", "decompiled": "int f(void)"}
+        active = {"programs": [{"path": "/x"}, {"path": "/nv", "active": True, "sha256": "aa" * 32}]}
+        other = {"programs": [{"path": "/uvm", "active": True, "sha256": "bb" * 32}]}
+        with patch.object(bridge, "_NV_KNOWLEDGE", knowledge), patch.object(bridge, "_PROGRAM_SHA256", None), \
+             patch.object(bridge, "_nv_get_text", return_value=raw), \
+             patch.object(bridge.nv_analysis, "render", return_value="named"), \
+             patch.object(bridge.decompile_jobs, "busy", return_value=None), \
+             patch.object(bridge.requests, "post") as post, \
+             patch.object(bridge, "safe_get_json", return_value=active) as get:
+            self.assertEqual([bridge.nv_decompile(name="f") for _ in range(2)], ["named", "named"])
+            self.assertEqual(get.call_count, 1)
+            post.return_value.text = "ok"
+            get.return_value = other
+            bridge.switch_program("/uvm")                          # another program: the names must stop
+            text = bridge.nv_decompile(name="f")
+            self.assertIn("int f(void)", text)
+            self.assertIn("the open program is bbbbbbbbbbbb", text)
+            self.assertIsNone(bridge._nv_knowledge_or_none())
+            self.assertIn("not used", bridge.nv_apply("f", dry_run=False)["error"])
+            for reply, reason in (({"error": "busy"}, "busy"), ({"programs": [{"active": True}]}, "without a recorded")):
+                bridge._forget_program()
+                get.return_value = reply
+                self.assertIn(reason, bridge.nv_decompile(name="f"))
+
     def test_an_annotation_failure_still_gives_the_plain_decompile(self):
         with patch.object(bridge, "_nv_knowledge", return_value=object()), \
              patch.object(bridge, "_nv_get_text", return_value={"name": "f", "decompiled": "int f(void)"}), \

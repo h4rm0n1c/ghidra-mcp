@@ -157,6 +157,9 @@ class GhidraAPI:
                 collect(child, f"{prefix}/{child.getName()}")
 
         collect(root)
+        for item in progs:
+            if item["active"] and self._program is not None:      # the file it was imported from
+                item["sha256"] = str(self._program.getExecutableSHA256() or "")
         return json.dumps({"programs": progs, "total": len(progs)})
 
     # ── Projects ───────────────────────────────────────────────────
