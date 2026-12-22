@@ -228,3 +228,6 @@ the backend port as well. The program is an immutable copy, so requests run in p
 administrative server saves appear on the next call; unsaved ones do not.
 
 It does not protect the administrative ports: a process of the same user that connects to 8086 or 8087 can write.
+With `GHIDRA_MCP_REFUSE_WORKERS=1` the administrative pair refuses a client whose environment, or a parent's, has
+`CLI_SUBAGENTS_JOB_ID` (`worker_guard.py`) and names the read-only address. That stops a worker with the wrong address
+by accident. It is not a security boundary: a client that it cannot identify is served.
