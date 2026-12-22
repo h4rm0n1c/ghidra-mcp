@@ -15,7 +15,7 @@ try:
 except ImportError:                             # Python before 3.11
     import sre_parse as re_parser
 
-SCHEMA = 1
+SCHEMA = 2
 MAX_LIMIT = 200
 MAX_CHARS = 24000
 SECONDS = 10
@@ -149,6 +149,18 @@ class Request:
         more = f", {len(slots) - 1} more slots" if len(slots) > 1 else ""
         return f" [{cls} HAL {slot:+#x}: {shown}{more}]"
 
+    def slot_callers(self, name):
+        """Calls through the HAL slots that hold this function, on an object that has the class of the slot."""
+        out = []
+        for cls, slot in self.rows("SELECT DISTINCT class, slot FROM hal WHERE func=? ORDER BY class, slot", name)[:4]:
+            calls = self.rows("SELECT func, at, sure FROM icall WHERE class=? AND slot=? ORDER BY at", cls, slot)
+            out.append(f"Through {cls} HAL slot {slot:#x}, {len(calls)} calls (on chips where the slot holds {name}):")
+            out += [f"  {func} {at:#x}{'' if sure else ' ?'}" for func, at, sure in calls[:20]]
+            out += [f"  ... {len(calls) - 20} more"] if len(calls) > 20 else []
+            unknown, = self.rows("SELECT COUNT(*) FROM icall WHERE class IS NULL AND slot=?", slot)[0]
+            out.append(f"  {unknown} more calls use slot {slot:#x} of an object whose class is not known (stock_callsites lists them).")
+        return out
+
     def insn(self, at):
         mnem, ops = self.rows("SELECT mnem, ops FROM insn JOIN text ON text.id=insn.text WHERE at=?", at)[0]
         return f"{at:#x}  {mnem} {ops}".rstrip()
@@ -204,6 +216,7 @@ class Request:
         out = [f"{len(found)} instructions in {len({f for _a, f in found})} functions; {self.index.about(self.other)}"]
         if value and not re.match(r"[0-9]", value):
             out.append("From code only: references from data tables (HAL tables, vtables) are not indexed.")
+            out += self.slot_callers(value)
         last, size = None, 0
         shown = 0
         for at, func in found[offset:offset + limit]:

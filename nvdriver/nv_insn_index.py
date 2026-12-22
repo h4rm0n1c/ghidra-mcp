@@ -26,7 +26,7 @@ from pathlib import Path
 
 from nv_receiver_index import RET, split_load, ROOT_PARAM
 
-SCHEMA = 1
+SCHEMA = 2
 MAX_VALUES = 12
 MAX_VISITS = 60
 UNKNOWN = frozenset([None])
@@ -403,6 +403,7 @@ def write(path, facts, receivers, base, meta):
         CREATE TABLE esc(func INT, base TEXT, off INT, at INT, how TEXT, class TEXT, sure INT, only INT);
         CREATE TABLE gap(func INT, reason TEXT);
         CREATE TABLE hal(class TEXT, slot INT, chip TEXT, func TEXT);
+        CREATE TABLE icall(func TEXT, at INT, class TEXT, slot INT, sure INT);
         CREATE TABLE form(class TEXT, status TEXT);
     """)
     many, classes = db.executemany, Classes(receivers)
@@ -412,6 +413,8 @@ def write(path, facts, receivers, base, meta):
     for cls, slot, _chip, func in hal:
         slots[(cls, slot)].add(func)
     many("INSERT INTO hal VALUES(?,?,?,?)", hal)
+    many("INSERT INTO icall VALUES(?,?,?,?,?)",
+         receivers.execute("SELECT func, at, class, slot, sure FROM icall"))
     many("INSERT INTO form VALUES(?,?)", receivers.execute("SELECT class, status FROM form").fetchall())
     for ident, (name, start, size, rows, f) in enumerate(facts, 1):
         db.execute("INSERT INTO func VALUES(?,?,?,?)", (ident, name, start + base, size))
@@ -466,7 +469,7 @@ def write(path, facts, receivers, base, meta):
         CREATE INDEX mem_unknown ON mem(off) WHERE class IS NULL;
         CREATE INDEX arg_base ON arg(func, base, off); CREATE INDEX arg_field ON arg(class, off);
         CREATE INDEX esc_base ON esc(func, base, off); CREATE INDEX esc_field ON esc(class, off);
-        CREATE INDEX hal_slot ON hal(class, slot); CREATE INDEX gap_func ON gap(func); ANALYZE;
+        CREATE INDEX hal_slot ON hal(class, slot); CREATE INDEX hal_func ON hal(func); CREATE INDEX icall_slot ON icall(slot, class); CREATE INDEX gap_func ON gap(func); ANALYZE;
     """)
     db.commit()
     db.close()

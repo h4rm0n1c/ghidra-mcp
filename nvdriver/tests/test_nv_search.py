@@ -74,7 +74,10 @@ class SearchTests(unittest.TestCase):
             CREATE TABLE meta(key, value); INSERT INTO meta VALUES('resource_offsets','{}');
             CREATE TABLE param(func, idx, class, sure); CREATE TABLE child(off, class); CREATE TABLE form(class, status);
             CREATE TABLE hal(class, slot, chip, func); INSERT INTO form VALUES('Clock','verified');
-            INSERT INTO hal VALUES('Clock',0x228,'GM107','hal_a'),('Clock',0x228,'GV100','hal_a');""")
+            INSERT INTO hal VALUES('Clock',0x228,'GM107','hal_a'),('Clock',0x228,'GV100','hal_a');
+            CREATE TABLE icall(func, at, class, slot, base, sure);
+            INSERT INTO icall VALUES('virtual',0x5000,'Clock',0x228,'p1',0),('direct',0x4000,'Clock',0x228,'p1',1),
+                ('user',0x6000,NULL,0x228,'p1',0),('user',0x7000,'Clock',0x230,'p1',1);""")
         cls.receivers.executemany("INSERT INTO param VALUES(?,1,'Clock',?)",
                                   [(n, n != "virtual") for n in ("take", "direct", "getter", "user", "store", "virtual", "unknown")])
         cls.facts = builder.scan(text, relocs, kinds, functions, at, BASE, 1)
@@ -139,6 +142,13 @@ class SearchTests(unittest.TestCase):
         self.assertIn(f"{self.starts['take'] + 0xf:#x}  call write", text)
         self.assertTrue(text.startswith("1 instructions"))
         self.assertIn("jmp deep", self.find("deep", kind="call"))            # a tail call is a call
+
+    def test_function_name_gives_calls_through_its_hal_slot(self):
+        text = self.find("hal_a")
+        self.assertIn("Clock HAL slot 0x228, 2 calls", text)
+        self.assertIn("  direct 0x4000\n  virtual 0x5000 ?\n  1 more calls use slot 0x228", text)
+        self.assertNotIn("0x7000", text)
+        self.assertNotIn("HAL slot", self.find("write"))
 
     def test_paging_covers_everything_once(self):
         whole = [l for l in self.find(mnemonic="mov", limit=200).splitlines() if l.startswith("  0x")]
