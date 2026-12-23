@@ -15,7 +15,7 @@ The headless backend decompiles one function at a time. Several MCP clients (par
 
 from collections import OrderedDict, deque
 from concurrent.futures import Future
-from threading import Condition, Thread
+from threading import Condition, Lock, Thread
 from time import monotonic
 from urllib.parse import urljoin
 from uuid import uuid4
@@ -37,6 +37,7 @@ def program_of(response):
 class DecompileJobs:
     def __init__(self, wait_seconds=WAIT_SECONDS, start_wait=0.0):
         self._cv = Condition()
+        self._decompiler = Lock()    # one backend decompile at a time, queued job or batch_decompile
         self._jobs = OrderedDict()   # job_id -> [key, target, queued_at, started_at, Future]
         self._by_key = {}            # key -> job_id whose result a new identical request may share
         self._queue = deque()        # (job_id, offset, limit) not yet started
@@ -119,8 +120,9 @@ class DecompileJobs:
                 self._active = job_id
                 backend, target = self._backend, rec[1]
             try:
-                response = requests.get(urljoin(backend, "decompile_function"),
-                                        params={**target, "offset": offset, "limit": limit}, timeout=(5, None))
+                with self._decompiler:     # batch_decompile holds it too: the backend runs one decompile at a time
+                    response = requests.get(urljoin(backend, "decompile_function"),
+                                            params={**target, "offset": offset, "limit": limit}, timeout=(5, None))
                 response.raise_for_status()
                 payload = response.json()
                 payload["program"] = program_of(response)
@@ -165,6 +167,11 @@ class DecompileJobs:
                 rec = self._jobs.get(job_id)
                 if rec is None or rec[4].done():
                     self._by_key.pop(key)
+
+    def exclusive(self):
+        """Held while a decompile that does not go through the queue (batch_decompile) runs, so that the backend
+        never runs two at once. Other backend calls do not take it."""
+        return self._decompiler
 
     def busy(self):
         """None when no decompile is running or queued; otherwise wait up to wait_seconds, then report busy."""

@@ -10,7 +10,11 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import decompile_jobs  # noqa: E402
+import test_nv_bridge_analysis  # noqa: E402
+
+bridge = test_nv_bridge_analysis.bridge
 
 
 class FakeBackend:
@@ -139,6 +143,80 @@ class StartWait(unittest.TestCase):
             be.gate.release()
             t.join(5)
             self.assertEqual(got["status"], "completed")
+
+
+class BatchDecompileSerialization(unittest.TestCase):
+    """batch_decompile opens its own decompiler session: it must not run at the same time as a queued decompile."""
+
+    def setUp(self):
+        self.jobs = decompile_jobs.DecompileJobs(wait_seconds=5)
+        self.jobs.busy = lambda: None     # as serve_mcp.py --read-only leaves it: reads answer while a decompile runs
+        self.jobs_patch = mock.patch.object(bridge, "decompile_jobs", self.jobs)
+        self.jobs_patch.start()
+        self.lock = threading.Lock()
+        self.running = {"decompile": 0, "batch": 0, "together": 0}
+        self.decompile_gate, self.batch_gate = threading.Event(), threading.Event()
+        self.threads = []
+
+    def tearDown(self):
+        self.decompile_gate.set()
+        self.batch_gate.set()
+        for thread in self.threads:
+            thread.join(10)
+        self.assertTrue(wait_for(lambda: self.jobs._worker is None))
+        self.jobs_patch.stop()
+
+    def _run(self, kind, gate):
+        with self.lock:
+            self.running[kind] += 1
+            self.running["together"] = max(self.running["together"],
+                                           self.running["decompile"] + self.running["batch"])
+        gate.wait(10)
+        with self.lock:
+            self.running[kind] -= 1
+
+    def _get(self, url, params=None, timeout=None):
+        if url.endswith("list_programs"):
+            return mock.Mock(headers={"X-Ghidra-Program": "aa" * 32})
+        if url.endswith("get_bytes"):
+            return mock.Mock(ok=True, text="c3", headers={"X-Ghidra-Program": "aa" * 32})
+        self._run("decompile", self.decompile_gate)
+        response = mock.Mock(headers={"X-Ghidra-Program": "aa" * 32})
+        response.raise_for_status = lambda: None
+        response.json = lambda: {"decompiled": "fn"}
+        return response
+
+    def _post(self, url, json=None, timeout=None, headers=None):
+        self._run("batch", self.batch_gate)
+        return mock.Mock(ok=True, text='{"functions": [], "total": 0}')
+
+    def _start(self, target, *args):
+        thread = threading.Thread(target=target, args=args)
+        thread.start()
+        self.threads.append(thread)
+        return thread
+
+    def test_batch_decompile_waits_for_a_running_decompile(self):
+        with mock.patch.object(bridge.requests, "get", side_effect=self._get), \
+             mock.patch.object(bridge.requests, "post", side_effect=self._post):
+            self._start(bridge.decompile_function, "f")
+            self.assertTrue(wait_for(lambda: self.running["decompile"] == 1))
+            self._start(bridge.batch_decompile, ["0x1"])
+            time.sleep(0.2)
+            self.assertEqual(self.running["batch"], 0, "batch_decompile ran beside a queued decompile")
+            self.decompile_gate.set()
+            self.assertTrue(wait_for(lambda: self.running["batch"] == 1))
+            self.batch_gate.set()
+            self.threads[1].join(10)
+        self.assertEqual(self.running["together"], 1)
+
+    def test_other_reads_answer_while_a_batch_runs(self):
+        with mock.patch.object(bridge.requests, "get", side_effect=self._get), \
+             mock.patch.object(bridge.requests, "post", side_effect=self._post):
+            self._start(bridge.batch_decompile, ["0x1"])
+            self.assertTrue(wait_for(lambda: self.running["batch"] == 1))
+            self.assertEqual(bridge.get_bytes("0x1"), "c3")    # a plain read does not take the decompiler's lock
+            self.batch_gate.set()
 
 
 if __name__ == "__main__":

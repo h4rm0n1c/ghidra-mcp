@@ -69,8 +69,9 @@ def job_of(client_port, server_port):
 
 
 def refusal(job):
+    port = os.environ.get("GHIDRA_RO_BRIDGE_PORT") or "8091"     # the read-only bridge's port, as its control script sets it
     return (f"csa job {job}: this is the administrative Ghidra server and it does not serve workers. "
-            "Use the read-only one, http://127.0.0.1:8091/mcp.")
+            f"Use the read-only one, http://127.0.0.1:{port}/mcp.")
 
 
 def asgi(app, server_port, log):

@@ -73,9 +73,10 @@ def safe_post(endpoint: str, data: dict | str, timeout: int = 30) -> str:
     except Exception as e:
         return f"Request failed: {str(e)}"
 
-def safe_post_json(endpoint: str, data: dict, program: str = "") -> str:
-    """POST with JSON body instead of form-encoded. With `program` the backend refuses unless that file is open."""
-    if busy := decompile_jobs.busy():
+def safe_post_json(endpoint: str, data: dict, program: str = "", wait: bool = True) -> str:
+    """POST with JSON body instead of form-encoded. With `program` the backend refuses unless that file is open.
+    `wait=False` skips the wait for a running decompile: the caller holds decompile_jobs.exclusive()."""
+    if wait and (busy := decompile_jobs.busy()):
         return json.dumps(busy)
     decompile_jobs.invalidate()  # a POST may change the program
     try:
@@ -91,9 +92,9 @@ def safe_post_json(endpoint: str, data: dict, program: str = "") -> str:
         return f"Request failed: {str(e)}"
 
 
-def safe_post_json_result(endpoint: str, data: dict, program: str = "") -> dict:
+def safe_post_json_result(endpoint: str, data: dict, program: str = "", wait: bool = True) -> dict:
     """POST JSON and preserve the server's structured response when possible."""
-    raw = safe_post_json(endpoint, data, program)
+    raw = safe_post_json(endpoint, data, program, wait)
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
@@ -1512,7 +1513,10 @@ def analyze_dataflow(address: str, variable: str = "", direction: str = "backwar
 @mcp.tool()
 def batch_decompile(addresses: list[str]) -> dict:
     """Decompile up to 20 functions in one Ghidra decompiler session."""
-    return safe_post_json_result("batch_decompile", {"addresses": addresses})
+    # Its own decompiler session: it holds the queue's backend lock instead of going round it, so that it never
+    # runs beside a queued decompile (the read-only backend is threaded). Other reads do not take that lock.
+    with decompile_jobs.exclusive():
+        return safe_post_json_result("batch_decompile", {"addresses": addresses}, wait=False)
 
 @mcp.tool()
 def batch_set_comments(comments: list[dict]) -> dict:

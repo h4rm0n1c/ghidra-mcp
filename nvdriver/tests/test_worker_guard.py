@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import worker_guard
@@ -39,6 +40,12 @@ class GuardTests(unittest.TestCase):
 
     def test_an_unknown_connection_is_let_through(self):
         self.assertIsNone(worker_guard.job_of(1, 1))
+
+    def test_the_refusal_names_the_configured_read_only_port(self):
+        with mock.patch.dict(os.environ, {"GHIDRA_RO_BRIDGE_PORT": "9999"}):
+            self.assertIn("http://127.0.0.1:9999/mcp", worker_guard.refusal("j1"))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIn("http://127.0.0.1:8091/mcp", worker_guard.refusal("j1"))
 
 
 if __name__ == "__main__":

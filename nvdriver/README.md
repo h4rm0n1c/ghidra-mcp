@@ -23,26 +23,49 @@ the commits that follow it.
 | MCP bridge | `http://127.0.0.1:8087/mcp` (Streamable HTTP) and `/sse` (`serve_mcp.py`) |
 | Instance name | `GHIDRA_MCP_INSTANCE_NAME=ghidra-mcp-nvdriver` |
 
-Both ports listen on 127.0.0.1 only.
+Both ports listen on 127.0.0.1 only. The read-only instance has its own pair, 8090 and 8091 by default
+(see "Read-only instance for workers" below).
 
 ## Requirements
 
-- Ghidra 12.1 (`GHIDRA_INSTALL_DIR`)
+- Ghidra 12.1 (`GHIDRA_INSTALL_DIR`; the control scripts default to `/opt/ghidra_12.1_PUBLIC`)
 - A JDK that Ghidra 12.1 accepts (tested with JDK 23)
-- Python 3.10 or later with `requirements.txt`
+- Python 3.10 or later, in a venv with `requirements.txt`:
+
+  ```sh
+  python3 -m venv venv
+  venv/bin/pip install -r requirements.txt
+  ```
+
+- `bwrap` (bubblewrap) only for the read-only instance (`ghidra-mcp-nvdriver-ro.ctl`), for example
+  `apt install bubblewrap` on Debian or Ubuntu
+- `capstone` and `unicorn` only to build the optional NVIDIA indexes (`nv_receiver_index.py`,
+  `nv_insn_index.py`): `venv/bin/pip install capstone unicorn`. The backend and the bridge do not use them.
 
 ## Service
 
-`ghidra-mcp-nvdriver.ctl` is the control script. Copy it next to the case
-directory and set `NVDRIVER_RE_DIR`. The script expects this layout:
+`ghidra-mcp-nvdriver.ctl` is the control script of the administrative
+instance; `ghidra-mcp-nvdriver-ro.ctl` is the read-only one (see below).
+Both read `NVDRIVER_RE_DIR` and can be run from any directory. The
+administrative script expects this layout:
 
 ```
 $NVDRIVER_RE_DIR/
-  venv/                     Python venv with requirements.txt
+  venv/                     Python venv with requirements.txt (Requirements)
   runtime/                  this folder's *.py files and projects.json
   runtime/scripts/          GhidraScripts (scripts/ScanDisplacement.java)
   ghidra/                   the Ghidra project (nvdriver.gpr, nvdriver.rep)
   state/                    PID files, logs, user.home, XDG dirs
+  state/ro/                 the read-only instance's state
+  runtime-ro/               the read-only instance's *.py files and projects.json
+```
+
+```sh
+case=/path/to/case
+mkdir -p "$case/runtime/scripts" "$case/state"
+cp *.py "$case/runtime/"
+cp scripts/*.java "$case/runtime/scripts/"
+cp projects.example.json "$case/runtime/projects.json"   # then set the paths in it
 ```
 
 ```sh
@@ -54,9 +77,13 @@ instance does not share Ghidra preferences with other instances. Ghidra's
 launcher reads the JDK path from
 `state/config/ghidra/ghidra_12.1_PUBLIC/java_home.save`, or from `JAVA_HOME`.
 
-Copy `projects.example.json` to `runtime/projects.json` and set the paths.
-The `scripts` key sets the GhidraScript folder for `run_script` and
-`list_scripts`.
+`projects.json` (copied from `projects.example.json`) names each project's
+directory and program, and its `scripts` key sets the GhidraScript folder for
+`run_script` and `list_scripts`.
+
+The read-only script wants the same files and a `projects.json` in
+`runtime-ro/`, and writes to `state/ro/` (see "Read-only instance for
+workers" below).
 
 ## Client configuration
 
@@ -72,13 +99,23 @@ Offsets are never replaced: removing the `/*@..*/` comments gives the raw text.
 It needs two things; without them the tools say why and return plain output.
 
 - `GHIDRA_MCP_VBIOS_LAB_DIR`: a vbios-lab checkout (field registry, read only).
+  Configure the checkout as vbios-lab's own README says (its first-time
+  setup): it must know the stock object, the nvdriver source and a Python
+  with unicorn for the HAL runs.
 - The receiver index, a SQLite file at `GHIDRA_MCP_NV_INDEX` (default
-  `~/.cache/ghidra-mcp-nvdriver/nv-receivers.sqlite`). Build it once for each
-  vbios-lab release, with a Python that has capstone and unicorn:
+  `~/.cache/ghidra-mcp-nvdriver/nv-receivers.sqlite`; the read-only control
+  script defaults it to `$NVDRIVER_RE_DIR/state/nv-receivers.sqlite`). Build
+  it once for each vbios-lab release, with a Python that has capstone and
+  unicorn:
 
 ```sh
-python3 nv_receiver_index.py --vbios-lab "$GHIDRA_MCP_VBIOS_LAB_DIR" --ogkm OGKM_TREE --out INDEX.sqlite
+OGKM_TREE=/path/to/open-gpu-kernel-modules   # optional: control, status and NVOC class names
+python3 nv_receiver_index.py --vbios-lab "$GHIDRA_MCP_VBIOS_LAB_DIR" --ogkm "$OGKM_TREE" --out INDEX.sqlite
 ```
+
+Export `GHIDRA_MCP_VBIOS_LAB_DIR` (and `GHIDRA_MCP_NV_INDEX`,
+`GHIDRA_MCP_NV_SEARCH_INDEX` if the indexes are not in the default places)
+before starting the service: the control scripts pass their environment on.
 
 A class is given to an argument only when it follows from a GPU HAL binding, an
 exported control handler, the register aperture, a child pointer load or a
@@ -90,7 +127,9 @@ operand text, the data tables that hold a function, or an object field such as `
 also follows a pointer into the object (`lea rcx, [obj+0x1050]`) through calls
 and HAL slots, shows the chain, and lists what it could not follow. It reads
 only a second SQLite file, `GHIDRA_MCP_NV_SEARCH_INDEX` (default
-`~/.cache/ghidra-mcp-nvdriver/nv-instructions.sqlite`), never the backend, so
+`~/.cache/ghidra-mcp-nvdriver/nv-instructions.sqlite`; the read-only control
+script defaults it to `$NVDRIVER_RE_DIR/state/nv-instructions.sqlite`), never
+the backend, so
 it works during a long decompile and does not depend on the open program; each
 reply names its driver file. With
 `kind="callers"` it goes up from a function to every entry point (RM control,
@@ -197,6 +236,8 @@ regression suite tests them.
 `tests/run_regression.py` starts an isolated server and bridge on ports
 18086/18087 with a temporary project, user.home and `projects.json`. It
 imports the fixtures in `fixtures/` and does not touch any other project.
+`--part read-only` runs only the read-only instance checks (ports
+18096/18097); the default `--part main` runs the rest.
 
 ```sh
 GHIDRA_INSTALL_DIR=/opt/ghidra_12.1_PUBLIC \
@@ -205,7 +246,8 @@ GHIDRA_INSTALL_DIR=/opt/ghidra_12.1_PUBLIC \
 ```
 
 `fixtures/fixture.c` is a small program with a method pointer at +0x470 and
-a field at +0x1090. `fixtures/make_fixtures.sh` builds a plain and a
+a field at +0x1090. The unit tests need no Ghidra: `python3 -m pytest tests -q`
+(the search tests are skipped without capstone). `fixtures/make_fixtures.sh` builds a plain and a
 retpoline (`-mindirect-branch=thunk-extern`) x86-64 ELF object.
 `fixtures/SHA256SUMS` has the hashes of the committed objects.
 
@@ -221,13 +263,17 @@ architecture, read-only script and unchanged-on-restart checks fail there.
 
 ## Read-only instance for workers
 
-`ghidra-mcp-nvdriver-ro.ctl start` runs a second backend and bridge (ports 8090 and 8091) beside the administrative
-pair, on the same project. It needs `bwrap`, and its code in `$NVDRIVER_RE_DIR/runtime-ro` with a `projects.json`.
+`ghidra-mcp-nvdriver-ro.ctl start` runs a second backend and bridge beside the administrative pair, on the same
+project: backend `http://127.0.0.1:8090`, bridge `http://127.0.0.1:8091/mcp` (and `/sse`). These are the script's
+defaults; `GHIDRA_RO_BACKEND_PORT` and `GHIDRA_RO_BRIDGE_PORT` change them, and `GHIDRA_RO_PROJECT_DIR` /
+`GHIDRA_RO_PROJECT_NAME` change the project. It needs `bwrap`, its code in `$NVDRIVER_RE_DIR/runtime-ro` with a
+`projects.json`, and writes its own state to `$NVDRIVER_RE_DIR/state/ro`.
 `read_only.py` lists what it offers and why some harmless-sounding tools are left out; everything else is refused, on
 the backend port as well. The program is an immutable copy, so requests run in parallel. Changes that the
 administrative server saves appear on the next call; unsaved ones do not.
 
 It does not protect the administrative ports: a process of the same user that connects to 8086 or 8087 can write.
 With `GHIDRA_MCP_REFUSE_WORKERS=1` the administrative pair refuses a client whose environment, or a parent's, has
-`CLI_SUBAGENTS_JOB_ID` (`worker_guard.py`) and names the read-only address. That stops a worker with the wrong address
+`CLI_SUBAGENTS_JOB_ID` (`worker_guard.py`) and names the read-only address, at the bridge port that
+`GHIDRA_RO_BRIDGE_PORT` sets (8091 by default). That stops a worker with the wrong address
 by accident. It is not a security boundary: a client that it cannot identify is served.
