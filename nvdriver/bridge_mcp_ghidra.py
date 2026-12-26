@@ -6,24 +6,30 @@
 # ]
 # ///
 
+import asyncio
 import sys
 import json
+import os
+import re
+import time
 import requests
 import argparse
 import logging
 from urllib.parse import urljoin
 
 from mcp.server.fastmcp import FastMCP
-from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME
+from instance_config import DEFAULT_CATEGORY, INSTANCE_NAME, NV_INDEX, NV_SEARCH_INDEX, VBIOS_LAB_DIR
 from capability_catalog import catalog
-from decompile_jobs import DecompileJobs
+from decompile_jobs import START_WAIT, DecompileJobs, program_of
+import nv_analysis
+import nv_search as driver_search
 
 DEFAULT_GHIDRA_SERVER = "http://127.0.0.1:8082/"
 
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP(INSTANCE_NAME)
-decompile_jobs = DecompileJobs()
+decompile_jobs = DecompileJobs(start_wait=START_WAIT)
 
 # Initialize ghidra_server_url with default value
 ghidra_server_url = DEFAULT_GHIDRA_SERVER
@@ -52,6 +58,7 @@ def safe_get(endpoint: str, params: dict = None) -> list:
 def safe_post(endpoint: str, data: dict | str, timeout: int = 30) -> str:
     if busy := decompile_jobs.busy():
         return json.dumps(busy)
+    decompile_jobs.invalidate()  # a POST may change the program
     try:
         url = urljoin(ghidra_server_url, endpoint)
         if isinstance(data, dict):
@@ -66,13 +73,16 @@ def safe_post(endpoint: str, data: dict | str, timeout: int = 30) -> str:
     except Exception as e:
         return f"Request failed: {str(e)}"
 
-def safe_post_json(endpoint: str, data: dict) -> str:
-    """POST with JSON body instead of form-encoded."""
-    if busy := decompile_jobs.busy():
+def safe_post_json(endpoint: str, data: dict, program: str = "", wait: bool = True) -> str:
+    """POST with JSON body instead of form-encoded. With `program` the backend refuses unless that file is open.
+    `wait=False` skips the wait for a running decompile: the caller holds decompile_jobs.exclusive()."""
+    if wait and (busy := decompile_jobs.busy()):
         return json.dumps(busy)
+    decompile_jobs.invalidate()  # a POST may change the program
     try:
         url = urljoin(ghidra_server_url, endpoint)
-        response = requests.post(url, json=data, timeout=30)
+        response = requests.post(url, json=data, timeout=30,
+                                 headers={"X-Ghidra-Expect-Program": program} if program else None)
         response.encoding = 'utf-8'
         if response.ok:
             return response.text.strip()
@@ -82,9 +92,9 @@ def safe_post_json(endpoint: str, data: dict) -> str:
         return f"Request failed: {str(e)}"
 
 
-def safe_post_json_result(endpoint: str, data: dict) -> dict:
+def safe_post_json_result(endpoint: str, data: dict, program: str = "", wait: bool = True) -> dict:
     """POST JSON and preserve the server's structured response when possible."""
-    raw = safe_post_json(endpoint, data)
+    raw = safe_post_json(endpoint, data, program, wait)
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
@@ -93,8 +103,22 @@ def safe_post_json_result(endpoint: str, data: dict) -> dict:
 
 def safe_get_json(endpoint: str, params: dict = None) -> dict | list:
     """GET and return parsed JSON.  Returns {"error": ...} on failure."""
+    return get_json_and_program(endpoint, params)[0]
+
+
+_LAST_PROGRAM = ""
+
+
+def _note_program(program: str) -> None:
+    """The file that Ghidra last answered for. nv_search does not ask, but it warns when this is another file."""
+    global _LAST_PROGRAM
+    _LAST_PROGRAM = program or _LAST_PROGRAM
+
+
+def get_json_and_program(endpoint: str, params: dict = None) -> tuple[dict | list, str]:
+    """The parsed reply and which file the backend had open when it gave it."""
     if busy := decompile_jobs.busy():
-        return busy
+        return busy, ""
     if params is None:
         params = {}
     url = urljoin(ghidra_server_url, endpoint)
@@ -102,10 +126,11 @@ def safe_get_json(endpoint: str, params: dict = None) -> dict | list:
         response = requests.get(url, params=params, timeout=30)
         response.encoding = "utf-8"
         if response.ok:
-            return response.json()
-        return {"error": f"HTTP {response.status_code}: {response.text.strip()[:200]}"}
+            _note_program(program_of(response))
+            return response.json(), program_of(response)
+        return {"error": f"HTTP {response.status_code}: {response.text.strip()[:200]}"}, ""
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": str(e)}, ""
 
 
 # ---------------------------------------------------------------------------
@@ -278,11 +303,13 @@ def promote_class_structure_fields(class_name: str, source_name: str,
 
 @mcp.tool()
 def decompile_function(name: str, offset: int = 0, limit: int = 0) -> dict:
-    """Start an exact-name decompile and return a job ID immediately.
+    """Start an exact-name decompile and return its result.
 
-    Retrieve output with get_decompile_job. Offset and limit select output
-    lines; zero limit returns all lines. If accepted is false, the returned
-    ID belongs to the already-running job and this request was not started.
+    A decompile that takes more than about 5 seconds, or waits behind others, returns status queued or
+    running and a job ID; retrieve that one with get_decompile_job. Offset and limit select output
+    lines; zero limit returns all lines. Requests are queued and run one at a
+    time; each gets its own job ID (status queued, running, completed or failed),
+    and an identical request shares the existing job or its cached result.
     """
     return decompile_jobs.start(ghidra_server_url, {"name": name}, offset, limit)
 
@@ -448,11 +475,13 @@ def list_functions() -> dict:
 
 @mcp.tool()
 def decompile_function_by_address(address: str, offset: int = 0, limit: int = 0) -> dict:
-    """Start a decompile by address and return a job ID immediately.
+    """Start a decompile by address and return its result.
 
-    Retrieve output with get_decompile_job. Offset and limit select output
-    lines; zero limit returns all lines. If accepted is false, the returned
-    ID belongs to the already-running job and this request was not started.
+    A decompile that takes more than about 5 seconds, or waits behind others, returns status queued or
+    running and a job ID; retrieve that one with get_decompile_job. Offset and limit select output
+    lines; zero limit returns all lines. Requests are queued and run one at a
+    time; each gets its own job ID (status queued, running, completed or failed),
+    and an identical request shares the existing job or its cached result.
     """
     return decompile_jobs.start(ghidra_server_url, {"address": address}, offset, limit)
 
@@ -467,23 +496,244 @@ def get_decompile_job(job_id: str | None = None) -> dict:
     """
     return decompile_jobs.status(job_id)
 
+
+_NV_KNOWLEDGE = None
+
+
+def _nv_knowledge(program: str):
+    """The NVIDIA names, only for a reply about the driver file that they were taken from. `program` is the
+    backend's stamp on that same reply, so a switch by any client cannot come between the two."""
+    global _NV_KNOWLEDGE
+    _note_program(program)
+    if _NV_KNOWLEDGE is None:
+        _NV_KNOWLEDGE = nv_analysis.Knowledge(VBIOS_LAB_DIR, NV_INDEX)
+    _NV_KNOWLEDGE.check_program(program)
+    return _NV_KNOWLEDGE
+
+
+def _nv_knowledge_or_none(program: str):
+    try:
+        return _nv_knowledge(program)
+    except Exception:
+        return None
+
+
+def _nv_target(function: str) -> dict:
+    """{"address": ...} or {"name": ...} for a function given either way."""
+    return {"address": function} if re.fullmatch(r"0x[0-9a-fA-F]+|[0-9a-fA-F]{7,}", function) else {"name": function}
+
+
+def _nv_get_text(target: dict) -> dict:
+    started = decompile_jobs.start(ghidra_server_url, target, 0, 0)
+    if not started.get("accepted"):
+        return started
+    return nv_analysis.wait_job(decompile_jobs, started["job_id"])
+
+
+def _nv_resolve_entry(address: str) -> dict:
+    result = safe_get_json("get_function_by_address", {"address": address})
+    return result if isinstance(result, dict) else {"error": "invalid function lookup response"}
+
+
+def _normal_address(address: str) -> str:
+    value = str(address or "")
+    return value if value.startswith("0x") else ("0x" + value if value and all(c in "0123456789abcdefABCDEF" for c in value) else value)
+
+
 @mcp.tool()
-def disassemble_function(address: str, offset: int = 0, limit: int = 50,
-                         start_address: str = None) -> dict:
+def nv_decompile(name: str = "", address: str = "", lines: str = "", detail: str = "", raw: bool = False) -> str:
+    """Decompile a stock NVIDIA function with known names placed in the code. Use this first for stock-driver questions.
+
+    Added comments look like /*@OBJVBIOS*/; "?" = inferred. Original offsets stay. The footer counts what has no name.
+    lines: only part of the code, "120-180" or a token such as "0x2e7". detail: evidence for "0x2e7", "param_1" or "all"
+    (who else reads or writes that field, targets per chip, sources). raw: the unchanged decompile.
+    For registers, argument setup or exact stores use search_function_disassembly.
     """
-    Get assembly code (address: bytes; mnemonic operands) for a function.
-    Paginate with offset/limit (default 50 lines).
-    Use start_address (hex, e.g. "0x10205642") to jump directly to an
-    instruction within the function without guessing offset index values.
-    start_address snaps to the nearest instruction at or before the given
-    address, so it no longer needs to land exactly on an instruction
-    boundary -- check the response's "resolved_start_address" field to see
-    what it snapped to.
+    if bool(name) == bool(address):
+        return "error: provide exactly one of name or address"
+    result = _nv_get_text({"name": name} if name else {"address": address})
+    if "error" in result:
+        return "error: " + str(result["error"])
+    text, function = result.get("decompiled", ""), result.get("name") or name or address
+    if raw:
+        return text
+    try:
+        knowledge = _nv_knowledge(result.get("program", ""))
+    except Exception as exc:
+        return f"{text.rstrip()}\n/*@ {exc}. This is the plain decompile. */"
+    try:
+        return nv_analysis.render(text, function, knowledge, lines, detail)
+    except Exception as exc:
+        logger.exception("nv_decompile %s", function)
+        return f"{text.rstrip()}\n/*@ Annotation failed ({type(exc).__name__}: {exc}). This is the plain decompile. */"
+
+
+_NV_SEARCH = None
+
+
+@mcp.tool()
+async def nv_search(value: str = "", kind: str = "", mnemonic: str = "", pattern: str = "", object_class: str = "",
+                    function: str = "", offset: int = 0, limit: int = 60) -> str:
+    """Search ALL of the stock driver at once, in well under a second, without waiting for Ghidra.
+
+    value: a constant "0x137004", a range "0x1000..0x10c0", a function name (its callers and who takes its address), or an
+    object field "ClockManager+0x1090": every access, including those through a pointer into the object that a caller
+    passes on, with the call chain; start there for "who writes this field?".
+    kind="callers" with a function name: every entry point that reaches it (RM control, table, named symbol) with one path
+    each, through direct calls and HAL slots; start there for "when does stock do this?". A path is code, not an execution.
+    kind: read, write, lea, imm, call or jmp (how the value is used). mnemonic: prefix. pattern: regular expression on the
+    operands, e.g. "\\[rbx \\+ 0x40\\]". object_class: only accesses to that class. function: only in this function.
+    Results are static analysis of the driver file named in the reply; "?" = inferred class.
     """
-    params = {"address": address, "offset": offset, "limit": limit}
-    if start_address is not None:
-        params["start_address"] = start_address
-    return safe_get_json("disassemble_function", params)
+    def run():
+        global _NV_SEARCH
+        if _NV_SEARCH is None:
+            _NV_SEARCH = driver_search.Index(NV_SEARCH_INDEX)
+        return driver_search.search(_NV_SEARCH, value, kind, mnemonic, pattern, object_class, function, offset, limit,
+                                    program=_LAST_PROGRAM)
+    try:
+        return await asyncio.to_thread(run)      # a sync tool would hold up every other client
+    except driver_search.SearchError as exc:
+        return f"error: {exc}"
+
+
+@mcp.tool()
+def nv_opacity(functions: list[str] | str) -> dict:
+    """Rank up to 10 stock functions by how many offsets and indirect calls have no name (60 second budget)."""
+    names = [functions] if isinstance(functions, str) else list(functions)
+    if not names:
+        return {"error": "provide at least one function name or address"}
+    if len(names) > 10:
+        return {"error": "nv_opacity is limited to 10 functions per call"}
+    rows = []
+    deadline = time.monotonic() + 60
+    for target in names:
+        try:
+            started = decompile_jobs.start(ghidra_server_url, _nv_target(target), 0, 0)
+            result = started if not started.get("accepted") else nv_analysis.wait_job(
+                decompile_jobs, started["job_id"], timeout=max(0, deadline - time.monotonic()))
+            if "error" in result:
+                rows.append({"function": target, "error": result["error"]})
+                continue
+            knowledge = _nv_knowledge(result.get("program", ""))
+            count, _state = nv_analysis.Function(result.get("decompiled", ""), result.get("name") or target,
+                                                 knowledge).counts()
+            rows.append({"function": target, "offsets": dict(count["offsets"]), "indirect_calls": dict(count["calls"]),
+                         "without_name": sum(c.get(k, 0) for c in count.values() for k in ("unnamed", "unknown"))})
+        except Exception as exc:
+            rows.append({"function": target, "error": str(exc)})
+    return {"functions": sorted(rows, key=lambda row: row.get("without_name", -1), reverse=True)}
+
+
+@mcp.tool()
+def nv_apply(functions: list[str] | str, dry_run: bool = True, replace_existing: bool = False) -> dict:
+    """Write the names nv_decompile found as plate comments. Only for a requested database update; dry_run=True
+    (default) shows the plan. Existing plate text is kept unless replace_existing=True; each write is logged.
+    """
+    names = [functions] if isinstance(functions, str) else list(functions)
+    planned, comments, seen_addresses, program = [], [], set(), ""
+    for target in names:
+        raw = _nv_get_text(_nv_target(target))
+        if "error" in raw:
+            planned.append({"function": target, "error": raw["error"]})
+            continue
+        try:
+            knowledge = _nv_knowledge(raw.get("program", ""))
+        except Exception as exc:
+            return {"error": str(exc), "dry_run": dry_run}
+        program = raw.get("program", "")
+        function = raw.get("name") or target
+        decompiled = raw.get("decompiled", "")
+        comment = "\n".join(nv_analysis.plate(decompiled, function, knowledge))
+        address = _normal_address(raw.get("address") or (target if target.startswith("0x") else ""))
+        if address:
+            resolved = _nv_resolve_entry(address)
+            if resolved.get("error") or not resolved.get("address"):
+                planned.append({"function": function, "address": address,
+                                "error": resolved.get("error", "function entry lookup failed")})
+                continue
+            address = _normal_address(resolved["address"])
+            function = resolved.get("name") or function
+        item = {"function": function, "address": address, "comment": comment}
+        planned.append(item)
+        if address and comment and address not in seen_addresses:
+            seen_addresses.add(address)
+            comments.append({"address": address, "comment": item["comment"], "type": "plate"})
+    if dry_run:
+        return {"dry_run": True, "planned": planned, "writes": len(comments)}
+    if any(not item.get("address") for item in planned if not item.get("error")):
+        return {"error": "could not resolve every function entry address; no comments written", "planned": planned}
+    if len(comments) > 100:
+        return {"error": "one nv_apply batch is limited to 100 comments; no comments written", "planned": planned}
+    if not comments:
+        return {"dry_run": False, "write_result": {"result": "no resolved facts; no comments written"},
+                "ledger_written": False, "planned": planned}
+    for comment_item in comments:
+        planned_item = next(p for p in planned if p.get("address") == comment_item["address"] and p.get("comment"))
+        previous = safe_post_json_result("get_comments", {"address": comment_item["address"]}, program)
+        if previous.get("error"):
+            return {"error": "could not read existing plate comment; no comments written", "planned": planned,
+                    "read_result": previous}
+        previous_text = (previous.get("comments") or {}).get("plate", "")
+        planned_item["previous_plate_comment"] = previous_text
+        comment_item["comment"] = nv_analysis.merge_plate_comment(previous_text, comment_item["comment"], replace_existing)
+    result = safe_post_json_result("batch_set_comments", {"comments": comments}, program) if comments else {"result": "no resolved facts"}
+    if "error" in result or result.get("isError"):
+        return {"dry_run": False, "write_result": result, "ledger_written": False}
+    ledger = os.environ.get("GHIDRA_MCP_NV_APPLY_LEDGER", os.path.join(os.path.expanduser("~/.local/state"), "ghidra-mcp-nvdriver", "nv-apply.jsonl"))
+    os.makedirs(os.path.dirname(os.path.abspath(ledger)), exist_ok=True)
+    try:
+        with open(ledger, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps({"timestamp": time.time(), "comments": comments,
+                                     "planned": planned, "result": result}, sort_keys=True) + "\n")
+    except OSError as exc:
+        return {"dry_run": False, "write_result": result, "ledger": ledger,
+                "ledger_written": False, "ledger_error": str(exc)}
+    return {"dry_run": False, "write_result": result, "ledger": ledger, "ledger_written": True}
+
+def _asm(endpoint: str, params: dict, include_bytes: bool) -> dict:
+    """A disassembly reply with one text line per instruction; the full records with include_bytes."""
+    result, program = get_json_and_program(endpoint, {k: v for k, v in params.items() if v is not None})
+    if include_bytes or not isinstance(result, dict) or not isinstance(result.get("instructions"), list):
+        return result
+    rows = result.pop("instructions")
+    result.pop("body", None)
+    result["instructions"] = nv_analysis.render_instructions(rows, _nv_knowledge_or_none(program))
+    return result
+
+
+@mcp.tool()
+def disassemble_function(address: str, offset: int = 0, limit: int = 50, start_address: str = None,
+                         include_bytes: bool = False) -> dict:
+    """Consecutive instructions of a function, one text line each, with call targets after ";".
+
+    Page with offset/limit, or start at start_address (snaps to the instruction at or before it). To look for an
+    offset, register, constant or call, use search_function_disassembly instead: it costs far less.
+    include_bytes returns records with the instruction bytes.
+    """
+    return _asm("disassemble_function", {"address": address, "offset": offset, "limit": limit,
+                                         "start_address": start_address}, include_bytes)
+
+
+@mcp.tool()
+def search_function_disassembly(address: str, mnemonic: str | None = None, operand_pattern: str | None = None,
+                                operand_match_mode: str = "substring", max_results: int = 200, context: int = 0,
+                                include_bytes: bool = False) -> dict:
+    """Only the instructions of one function (address or name) that match, e.g. operand_pattern "+ 0x2e7]", "0x1373f0|0x132040"
+    (operand_match_mode="regex"), "R12", or a callee name; mnemonic is a prefix such as "CALL".
+
+    context=6 adds the instructions around each match (">" marks matches): use it for call argument setup.
+    An indirect call shows the load behind its retpoline thunk. total_scanned and total_matched say what is left out.
+    """
+    return _asm("search_function_disassembly", {
+        "address": address, "mnemonic": mnemonic, "operand_pattern": operand_pattern,
+        "operand_match_mode": operand_match_mode, "max_results": max_results, "context": context}, include_bytes)
+
+
+@mcp.tool()
+def disassemble_range(address: str, count: int = 20, include_bytes: bool = False) -> dict:
+    """count consecutive instructions from any code address, also outside a function; next_address continues."""
+    return _asm("disassemble_range", {"address": address, "count": count}, include_bytes)
 
 @mcp.tool()
 def set_decompiler_comment(address: str, comment: str, comment_type: str = "eol") -> str:
@@ -1263,7 +1513,10 @@ def analyze_dataflow(address: str, variable: str = "", direction: str = "backwar
 @mcp.tool()
 def batch_decompile(addresses: list[str]) -> dict:
     """Decompile up to 20 functions in one Ghidra decompiler session."""
-    return safe_post_json_result("batch_decompile", {"addresses": addresses})
+    # Its own decompiler session: it holds the queue's backend lock instead of going round it, so that it never
+    # runs beside a queued decompile (the read-only backend is threaded). Other reads do not take that lock.
+    with decompile_jobs.exclusive():
+        return safe_post_json_result("batch_decompile", {"addresses": addresses}, wait=False)
 
 @mcp.tool()
 def batch_set_comments(comments: list[dict]) -> dict:

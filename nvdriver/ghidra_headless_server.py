@@ -20,10 +20,15 @@ import re
 import signal
 import sys
 import traceback
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import threading
+import time
+from contextlib import contextmanager
+from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import jpype
 from instance_config import DEFAULT_CATEGORY, DEFAULT_PROGRAM_PATH, PROJECT_DIR, PROJECT_NAME, PROJECTS_FILE
+from read_only import GET_ENDPOINTS, POST_ENDPOINTS, ReadOnlyError
+import worker_guard
 
 HAS_GHIDRA = False
 try:
@@ -59,6 +64,39 @@ def _init_java_classes():
     SymbolType = jpype.JClass('ghidra.program.model.symbol.SymbolType')
     Function = jpype.JClass('ghidra.program.model.listing.Function')
 
+class ReadOnlyProject:
+    """A project opened without write access: Ghidra takes no lock on it, so the administrative server can have it open
+    for writing at the same time, and refuses to store anything through it."""
+
+    def __init__(self, directory, name):
+        locator = jpype.JClass("ghidra.framework.model.ProjectLocator")(directory, name)
+        if not locator.exists():
+            raise RuntimeError(f"No project {name} in {directory}")
+        self._rep = str(locator.getProjectDir())
+        self._data = jpype.JClass("ghidra.framework.data.DefaultProjectData")(locator, False, False)
+
+    def getProjectData(self):
+        return self._data
+
+    def getName(self):
+        return self._data.getProjectLocator().getName()
+
+    def saved_state(self):
+        """Changes when the administrative server saves: a save writes a new database file."""
+        found = []
+        for root, _dirs, files in os.walk(os.path.join(self._rep, "idata")):
+            for name in files:
+                if name.endswith(".gbf"):
+                    try:
+                        found.append((os.path.join(root, name), os.stat(os.path.join(root, name)).st_mtime_ns))
+                    except FileNotFoundError:
+                        pass
+        return sorted(found)
+
+    def close(self):
+        self._data.close()
+
+
 class GhidraAPI:
     """Bridges PyGhidra calls to GhidraMCP's JSON HTTP response format."""
 
@@ -70,8 +108,13 @@ class GhidraAPI:
     # main()'s shutdown path (which always saves once more regardless of
     # this counter, so a clean stop/restart never loses the last batch).
     _AUTO_SAVE_INTERVAL = 10
+    _BATCH_SECONDS = 25
 
-    def __init__(self):
+    def __init__(self, read_only=False):
+        self._read_only = read_only
+        self._readers = 0
+        self._gate = threading.Condition()
+        self._saved_state = None
         self._project = None
         self._program = None
         self._flat = None
@@ -98,6 +141,43 @@ class GhidraAPI:
             raise RuntimeError("No flat API")
         return self._flat
 
+    @contextmanager
+    def reading(self):
+        """Read-only mode, around each request: open the latest saved program first if there is a newer one, and
+        never while another request uses the present one."""
+        with self._gate:
+            state = self._project.saved_state()
+            if state and state != self._saved_state:
+                # After 10 s of a long decompile, answer from the present (complete) program; the next call tries again.
+                idle = self._gate.wait_for(lambda: self._readers == 0, timeout=10)
+                state = self._project.saved_state()
+                if idle and state != self._saved_state:
+                    self._reopen(state)
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._gate:
+                self._readers -= 1
+                self._gate.notify_all()
+
+    def _reopen(self, state):
+        before, path = dict(self.__dict__), self._current_program_path
+        entry = self._active_entry()
+        try:
+            self._project = ReadOnlyProject(entry["dir"], entry["name"])
+            self._program = None                    # switch_program would release it; it is needed if this fails
+            self.switch_program(path)
+        except Exception:
+            # For example a save in progress. Keep the open one, which is complete, and try again next time.
+            logger.exception("Could not open the newer database; the previous one stays in use")
+            self.__dict__.update(before)
+            return
+        self._saved_state = state
+        self._projects[self._project_key] = self._project
+        before["_program"].release(before["_program_consumer"])
+        before["_project"].close()
+
     def set_project(self, project):
         self._project = project
 
@@ -115,7 +195,10 @@ class GhidraAPI:
             raise RuntimeError(f"Program not found in project: {program_path}")
 
         consumer = JObjectClass()
-        program = df.getDomainObject(consumer, True, False, ConsoleTaskMonitor())
+        if self._read_only:
+            program = df.getImmutableDomainObject(consumer, -1, ConsoleTaskMonitor())   # -1: DEFAULT_VERSION
+        else:
+            program = df.getDomainObject(consumer, True, False, ConsoleTaskMonitor())
         self._program = program
         self._program_consumer = consumer
         self._current_program_path = program_path
@@ -196,6 +279,10 @@ class GhidraAPI:
         if key in self._projects:
             return self._projects[key]
         entry = self._project_entry(key)
+        if self._read_only:
+            self._projects[key] = project = ReadOnlyProject(entry["dir"], entry["name"])
+            self._saved_state = project.saved_state()
+            return project
         if entry.get("create"):
             os.makedirs(entry["dir"], exist_ok=True)
         project = pyghidra.open_project(entry["dir"], entry["name"],
@@ -212,7 +299,7 @@ class GhidraAPI:
         # version even when nothing changed, so an unconditional save would
         # rewrite a read-only project on every restart or program switch.
         try:
-            if self._program.isChanged():
+            if self._program.isChanged() and not self._read_only:
                 self._do_save()
             else:
                 logger.info("Program unchanged; release without save")
@@ -1041,12 +1128,14 @@ class GhidraAPI:
                     bytes_str = ""
             except Exception:
                 bytes_str = ""
-            all_instructions.append({
+            row = {
                 "address": str(ia),
                 "bytes": bytes_str,
                 "mnemonic": mnemonic,
                 "operands": op_str,
-            })
+            }
+            row.update(self._branch_target(instr))
+            all_instructions.append(row)
 
         total = len(all_instructions)
         if limit > 0:
@@ -1064,6 +1153,118 @@ class GhidraAPI:
         if resolved_start_address is not None:
             result["resolved_start_address"] = resolved_start_address
         return json.dumps(result)
+
+    def _branch_target(self, instr):
+        """{"target": name} for a CALL/JMP to a function; "via" adds the load that set a retpoline thunk's register."""
+        if not instr.getFlowType().isCall() and not instr.getFlowType().isJump():
+            return {}
+        for ref in instr.getReferencesFrom():
+            fn = self._function_manager.getFunctionAt(ref.getToAddress())
+            if fn is None:
+                continue
+            name = str(fn.getName())
+            prefix = "__x86_indirect_thunk_"
+            if not name.startswith(prefix):
+                return {"target": name}
+            register = name[len(prefix):].upper()
+            out = {"target": name}
+            previous = instr.getPrevious()
+            for _ in range(12):
+                if previous is None or previous.getFlowType().isCall() or previous.getFlowType().isJump():
+                    break
+                if register in [str(r) for r in previous.getResultObjects()]:
+                    if previous.getMnemonicString() == "MOV":
+                        out["via"] = f"{previous.getDefaultOperandRepresentation(1)} @{previous.getMinAddress()}"
+                    break
+                previous = previous.getPrevious()
+            return out
+        return {}
+
+    def _instruction_row(self, instr):
+        raw, actual = self._read_raw_bytes(instr.getMinAddress(), int(instr.getLength()))
+        ops = [str(instr.getDefaultOperandRepresentation(i)) for i in range(instr.getNumOperands())]
+        return {"address": str(instr.getMinAddress()), "bytes": " ".join(f"{b:02x}" for b in raw[:actual]),
+                "mnemonic": str(instr.getMnemonicString()), "operands": ", ".join(o for o in ops if o),
+                **self._branch_target(instr)}
+
+    def search_function_disassembly(self, address_str, mnemonic=None, operand_pattern=None,
+                                    operand_match_mode="substring", max_results=200, context=0):
+        """Search the instructions of one function (ported from flextalk/, same arguments).
+
+        operand_pattern is matched against the operand text of disassemble_function and against the name of a
+        call or jump target. context adds that many instructions before and after each match (rows without
+        "match"). total_scanned minus returned_count is what was left out.
+        """
+        fn = self._find_function_by_name(address_str)      # before the address: a name such as "add" is also hex
+        addr = self.program.getAddressFactory().getAddress(address_str) if fn is None else None
+        fn = self._function_manager.getFunctionContaining(addr) if addr is not None else fn
+        if fn is None:
+            return json.dumps({"error": f"No function at {address_str}"})
+        try:
+            max_results = max(1, min(int(max_results), 1000))
+            context = max(0, min(int(context), 20))
+        except (TypeError, ValueError):
+            return json.dumps({"error": "max_results and context must be integers"})
+        mode = str(operand_match_mode or "substring").strip().lower()
+        if mode not in ("substring", "regex"):
+            return json.dumps({"error": "operand_match_mode must be substring or regex"})
+        pattern = str(operand_pattern) if operand_pattern else ""
+        import re
+        try:
+            regex = re.compile(pattern if mode == "regex" else re.escape(pattern), re.IGNORECASE)
+        except re.error as exc:
+            return json.dumps({"error": f"Invalid operand regex: {exc}"})
+        prefix = str(mnemonic).strip().upper() if mnemonic else ""
+
+        scanned = matched = 0
+        hits, instructions = [], []
+        for instr in self._listing.getInstructions(fn.getBody(), True):
+            instructions.append(instr)
+            scanned += 1
+            if prefix and not str(instr.getMnemonicString()).upper().startswith(prefix):
+                continue
+            if pattern:
+                text = ", ".join(str(instr.getDefaultOperandRepresentation(i)) for i in range(instr.getNumOperands()))
+                if not regex.search(text) and not regex.search(self._branch_target(instr).get("target", "")):
+                    continue
+            matched += 1
+            if len(hits) < max_results:
+                hits.append(scanned - 1)
+        shown = sorted({k for h in hits for k in range(max(0, h - context), min(scanned, h + context + 1))})
+        chosen = set(hits)
+        rows = [{**self._instruction_row(instructions[k]), **({"match": True} if context and k in chosen else {})}
+                for k in shown]
+        return json.dumps({
+            "function": fn.getName(), "entry": str(fn.getEntryPoint()),
+            "mnemonic": prefix or None, "operand_pattern": pattern or None, "operand_match_mode": mode,
+            "total_scanned": scanned, "total_matched": matched, "matches_returned": len(hits),
+            "returned_count": len(rows), "truncated": matched > len(hits), "instructions": rows,
+        })
+
+    def disassemble_range(self, address_str, count=20):
+        """Decode a bounded run of instructions from any code address, not limited to a function
+        (ported from flextalk/, same arguments)."""
+        addr = self.program.getAddressFactory().getAddress(address_str)
+        if addr is None:
+            return json.dumps({"error": f"Invalid address: {address_str}"})
+        try:
+            count = max(1, min(int(count), 1000))
+        except (TypeError, ValueError):
+            return json.dumps({"error": "count must be an integer"})
+        instr = self._listing.getInstructionContaining(addr)
+        resolution = "containing" if instr is not None else "next"
+        instr = instr or self._listing.getInstructionAfter(addr)
+        if instr is None:
+            return json.dumps({"error": f"No instruction at or after {address_str}"})
+        rows = []
+        while instr is not None and len(rows) < count:
+            rows.append(self._instruction_row(instr))
+            instr = self._listing.getInstructionAfter(instr.getMinAddress())
+        return json.dumps({
+            "requested_address": address_str, "resolved_start_address": rows[0]["address"], "resolution": resolution,
+            "returned_count": len(rows), "next_address": str(instr.getMinAddress()) if instr is not None else None,
+            "instructions": rows,
+        })
 
     def list_classes(self, offset=0, limit=100):
         """List classes/namespaces via Symbol.getParentNamespace() — the real
@@ -1598,7 +1799,8 @@ class GhidraAPI:
                                      for source, target in sorted(edges)]})
 
     def batch_decompile(self, addresses):
-        """Decompile up to 20 functions with one decompiler session."""
+        """Decompile up to 20 functions with one decompiler session, within _BATCH_SECONDS: a client gives up after
+        30 seconds, and the rest of the batch would only hold up the others."""
         if not isinstance(addresses, list) or not addresses:
             return json.dumps({"error": "addresses must be a non-empty JSON list"})
         if len(addresses) > 20:
@@ -1609,12 +1811,18 @@ class GhidraAPI:
         decomp.openProgram(self.program)
         results = []
         try:
+            deadline = time.monotonic() + self._BATCH_SECONDS
             for address_str in addresses:
                 try:
                     fn = self._function_for_address(address_str)
-                    res = decomp.decompileFunction(fn, 0, ConsoleTaskMonitor())
+                    left = int(deadline - time.monotonic())
+                    res = decomp.decompileFunction(fn, left, ConsoleTaskMonitor()) if left > 0 else None
                     dec = res.getDecompiledFunction() if res else None
-                    if dec is None:
+                    if dec is None and time.monotonic() > deadline - 1:
+                        results.append({"address": address_str, "name": fn.getName(), "not_done": True,
+                                        "error": f"not finished within the batch's {self._BATCH_SECONDS} s; "
+                                                 "use decompile_function, which has no limit"})
+                    elif dec is None:
                         results.append({"address": address_str, "error": "Decompilation failed"})
                     else:
                         results.append({"address": str(fn.getEntryPoint()), "name": fn.getName(),
@@ -4968,9 +5176,14 @@ class GhidraAPI:
 
     # ── Write operations ──────────────────────────────────────────
 
+    def _refuse_if_read_only(self, description):
+        if self._read_only:
+            raise ReadOnlyError(f"read-only server: {description} changes the program and was refused")
+
     def _with_rollback(self, description, fn):
         """Run fn inside a transaction that is always rolled back: no change it makes is kept,
         and it is not counted as a write (so it never triggers an auto-save)."""
+        self._refuse_if_read_only(description)
         tx_id = self._program.startTransaction(description)
         try:
             return fn()
@@ -4982,6 +5195,7 @@ class GhidraAPI:
         a JSON string. Auto-saves every _AUTO_SAVE_INTERVAL successful writes
         (hardcoded — see class docstring comment) so work isn't silently lost
         if the server restarts before anyone thinks to call save()."""
+        self._refuse_if_read_only(description)
         tx_id = self._program.startTransaction(description)
         try:
             result = fn()
@@ -5014,6 +5228,7 @@ class GhidraAPI:
         return result
 
     def _do_save(self):
+        self._refuse_if_read_only("save")
         ConsoleTaskMonitor = jpype.JClass('ghidra.util.task.ConsoleTaskMonitor')
         mon = ConsoleTaskMonitor()
         df = self._program.getDomainFile()
@@ -8497,11 +8712,18 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("X-Ghidra-Program", self._program_sha256())
         self.end_headers()
         if isinstance(data, str):
             self.wfile.write(data.encode("utf-8"))
         else:
             self.wfile.write(data)
+
+    def _program_sha256(self):
+        """SHA-256 of the file the active program was imported from. Requests are handled one at a time, so the
+        stamp on a reply is that of the program which answered, whichever client switched programs before."""
+        program = self.api._program if self.api else None
+        return str(program.getExecutableSHA256() or "") if program is not None else ""
 
     def _send_error(self, msg, status=500):
         self._send_json(json.dumps({"error": msg}), status)
@@ -8513,6 +8735,28 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
         return vals[0]
 
     def do_GET(self):
+        self._guard(GET_ENDPOINTS, self._get)
+
+    def do_POST(self):
+        self._guard(POST_ENDPOINTS, self._post)
+
+    def _guard(self, allowed, answer):
+        if worker_guard.enabled():
+            job = worker_guard.job_of(self.client_address[1], self.server.server_address[1])
+            if job:
+                logger.warning("refused %s %s from csa job %s", self.command, self.path[:200], job)
+                self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1 << 20))
+                return self._send_error(worker_guard.refusal(job), 403)
+        if not self.api._read_only:
+            return answer()
+        path = urlparse(self.path).path.strip("/")
+        if path not in allowed:
+            self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1 << 20))   # or the reply can be lost
+            return self._send_error(f"read-only server: {self.command} /{path} is not offered here", 403)
+        with self.api.reading():
+            answer()
+
+    def _get(self):
         parsed = urlparse(self.path)
         path = parsed.path.strip("/")
         qs = parse_qs(parsed.query)
@@ -8539,7 +8783,7 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                     "searchFunctions", "get_function_by_address",
                     "get_current_address", "get_current_function",
                     "list_functions", "decompile_function",
-                    "disassemble_function", "xrefs_to", "xrefs_from",
+                    "disassemble_function", "search_function_disassembly", "disassemble_range", "xrefs_to", "xrefs_from",
                     "function_xrefs", "strings", "decompile",
                     "list_programs", "switch_program",
                     "list_projects", "switch_project", "import_program",
@@ -8593,6 +8837,8 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                         {"path": "/find_next_symbol", "params": {"address": "hex str", "direction": "'forward'|'backward' (forward)", "element_size": "int (optional)"}, "description": "Find the nearest defined symbol (function/label/data) strictly after/before an address, with distance_bytes. When element_size is given (e.g. 4 for uint32[], 12 for a struct), also computes elements_to_next and remainder_bytes for table-geometry work."},
                         {"path": "/function_xrefs", "params": {"name": "str or hex addr", "offset": "int (0)", "limit": "int (100)"}, "description": "Get xrefs to a named function or address"},
                         {"path": "/disassemble_function", "params": {"address": "hex str", "offset": "int (0)", "limit": "int (0)", "start_address": "hex str (optional)"}, "description": "Disassemble function, paginate by instruction index (offset) or hex address (start_address). start_address snaps to the nearest instruction at or before the given address (no need to hit an exact instruction boundary); the response's resolved_start_address field shows what it snapped to."},
+                        {"path": "/search_function_disassembly", "params": {"address": "hex str", "mnemonic": "str prefix (optional)", "operand_pattern": "str (optional)", "operand_match_mode": "substring|regex (substring)", "max_results": "int (200, maximum 1000)", "context": "int (0, maximum 20)"}, "description": "Instructions of one function whose operands or call-target name match."},
+                        {"path": "/disassemble_range", "params": {"address": "hex str", "count": "int (20, maximum 1000)"}, "description": "Consecutive instructions from any code address."},
                         {"path": "/classes", "params": {"offset": "int (0)", "limit": "int (100)"}, "description": "List class names mined from debug strings"},
                         {"path": "/list_class_methods", "params": {"class_name": "str", "offset": "int (0)", "limit": "int (500)"}, "description": "Complete method list (name + address) for ONE class/namespace, no caps -- /classes truncates every class to 10 method NAMES (no addresses) and 3 sample addresses total. Resolves the real Ghidra namespace and lists every direct-child Function symbol."},
                         {"path": "/segments", "params": {"offset": "int (0)", "limit": "int (100)"}, "description": "List memory segments"},
@@ -8829,6 +9075,12 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                     int(p("offset", 0)), int(p("limit", 100))),
                 "data": lambda: self.api.list_data(
                     int(p("offset", 0)), int(p("limit", 100))),
+                "search_function_disassembly":
+                    lambda: self.api.search_function_disassembly(
+                        p("address"), p("mnemonic"), p("operand_pattern"),
+                        p("operand_match_mode", "substring"), p("max_results", "200"), p("context", "0")),
+                "disassemble_range":
+                    lambda: self.api.disassemble_range(p("address"), p("count", "20")),
                 "disassemble_function":
                     lambda: self.api.disassemble_function(
                         p("address"), int(p("offset", 0)), int(p("limit", 0)),
@@ -8996,10 +9248,13 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
 
-    def do_POST(self):
+    def _post(self):
         path = urlparse(self.path).path.strip("/")
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length).decode("utf-8") if content_length else "{}"
+        expected = self.headers.get("X-Ghidra-Expect-Program")
+        if expected and not self._program_sha256().startswith(expected):
+            return self._send_error("another program is active; nothing was changed", 409)
         try:
             data = json.loads(body) if body else {}
         except json.JSONDecodeError:
@@ -9031,7 +9286,9 @@ class GhidraRequestHandler(BaseHTTPRequestHandler):
                     str(data.get("create_functions", "true")).lower() in ("1", "true", "yes")),
                 "run_script": lambda: self.api.run_script(
                     data.get("script", ""), data.get("args", ""),
-                    bool(data.get("read_only", True))),
+                    # Form posts carry "False"/"false"; bool("False") is True, which rolled back
+                    # every write run. Parse the string like the other boolean form fields.
+                    str(data.get("read_only", "true")).lower() in ("1", "true", "yes")),
                 "rename_function_by_address": lambda: self.api.rename_function_by_address(
                     data.get("function_address", ""),
                     data.get("new_name", "")),
@@ -9211,6 +9468,8 @@ def main():
     parser.add_argument("--program-path", default=DEFAULT_PROGRAM_PATH)
     parser.add_argument("--create-project", action=argparse.BooleanOptionalAction,
                         default=True, help="Create the configured project when it does not exist")
+    parser.add_argument("--read-only", action="store_true",
+                        help="Offer the reading endpoints of read_only.py only, on a project opened without its lock")
     args = parser.parse_args()
 
     if not HAS_GHIDRA:
@@ -9241,13 +9500,14 @@ def main():
             "dir": args.project_dir, "name": args.project_name,
             "create": args.create_project, "description": "from the command line"}
 
-    api = GhidraAPI()
+    api = GhidraAPI(read_only=args.read_only)
     api.set_registry(registry)
     api.switch_project(start_key, args.program_path)
     logger.info("Project %s active, program %s", start_key, api._current_program_path)
 
     GhidraRequestHandler.api = api
-    server = HTTPServer(("127.0.0.1", args.port), GhidraRequestHandler)
+    # An immutable program can be read by several requests at once; a writable one is used by one at a time.
+    server = (ThreadingHTTPServer if args.read_only else HTTPServer)(("127.0.0.1", args.port), GhidraRequestHandler)
     logger.info("Ghidra server running on http://127.0.0.1:%d", args.port)
     logger.info("Available endpoints: /methods, /list_functions, /decompile_function, /strings, /xrefs_to, ...")
     logger.info("Available programs: %s", api.list_programs())
