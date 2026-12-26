@@ -135,8 +135,13 @@ class GhidraAPI:
         # made to it since the last auto-save would be silently discarded
         # the moment we release it (same risk as an unsaved restart).
         if self._program is not None:
+            # Save only real changes. DomainFile.save writes a new database
+            # version even when nothing changed.
             try:
-                self._do_save()
+                if self._program.isChanged():
+                    self._do_save()
+                else:
+                    logger.info("Program unchanged; release without save")
             except Exception:
                 logger.exception("Save before switch_program failed")
             try:
@@ -8476,8 +8481,11 @@ def main():
         # Save synchronously right here instead, then hard-exit.
         try:
             if api._program is not None:
-                api._do_save()
-                logger.info("Saved on shutdown")
+                if api._program.isChanged():
+                    api._do_save()
+                    logger.info("Saved on shutdown")
+                else:
+                    logger.info("Program unchanged; shutdown without save")
         except Exception:
             logger.exception("Save on shutdown failed")
         os._exit(0)
@@ -8496,8 +8504,11 @@ def main():
         # multiple of _AUTO_SAVE_INTERVAL.
         if api._program is not None:
             try:
-                api._do_save()
-                logger.info("Saved on shutdown")
+                if api._program.isChanged():
+                    api._do_save()
+                    logger.info("Saved on shutdown")
+                else:
+                    logger.info("Program unchanged; shutdown without save")
             except Exception:
                 logger.exception("Save on shutdown failed")
         # Release program on shutdown
