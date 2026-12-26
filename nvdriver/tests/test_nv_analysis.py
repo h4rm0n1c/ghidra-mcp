@@ -80,6 +80,17 @@ class Base(unittest.TestCase):
         self.knowledge = nv_analysis.Knowledge(root, self.path)
         self.addCleanup(self._forget, os.path.join(root, "vbioslab"))
 
+    def edited(self, *statements):
+        """A second reader on the index, after these changes to it."""
+        db = sqlite3.connect(self.path)
+        for statement in statements:
+            db.execute(statement)
+        db.commit()
+        db.close()
+        knowledge = nv_analysis.Knowledge(self.dir.name, self.path)
+        self.addCleanup(knowledge.db.close)
+        return knowledge
+
     def _forget(self, path):
         self.knowledge.db.close()
         sys.modules.pop("stock_fields", None)
@@ -87,6 +98,35 @@ class Base(unittest.TestCase):
 
 
 class ReceiverTypes(Base):
+    def test_a_class_that_rests_on_an_inference_says_so(self):
+        # nv_receiver_index.py of this repository writes no such table; an index from a newer writer can have one.
+        k = self.edited("CREATE TABLE guess(func TEXT, idx INT)",
+                        "UPDATE param SET rule='inferred: a b', sure=0 WHERE func='child' AND idx=0",
+                        "INSERT INTO guess VALUES('child', 0)")
+        f = nv_analysis.Function(CODE, "child", k)
+        self.assertIn("inferred: a b", f.chain("child", 0)[0])
+        self.assertIn("not proven", f.chain("child", 0)[0])
+        self.assertNotIn("not proven", f.chain("child", 1)[0])
+        notes = [line for line in f.footer().split("\n") if line.startswith(("param_1:", "param_2:"))]
+        self.assertEqual([("not proven" in line) for line in notes], [True, False], notes)
+
+    def test_rules_of_a_newer_index_are_explained_or_shown_as_they_are(self):
+        for rule, text in (("executed", "seen in an offline start of the driver"),
+                           ("executed in a sweep", "seen when the function ran alone, offline"),
+                           ("class cast", "the cast at this call names the class"),
+                           ("executed: parent of the live objects", "the objects that it created offline have this parent"),
+                           ("a later rule", "a later rule")):
+            k = self.edited(f"UPDATE param SET rule='{rule}' WHERE func='child' AND idx=0")
+            line = nv_analysis.Function(CODE, "child", k).chain("child", 0)[0]
+            self.assertIn(f"child arg1 = OBJGPU: {text}", line)
+
+    def test_the_chain_follows_the_result_of_one_call(self):
+        k = self.edited("UPDATE param SET value='[R:helper#1a2b+8]' WHERE func='child' AND idx=1",
+                        "INSERT INTO param VALUES('helper#1a2b', -1, 'OBJVBIOS', 'returns', 0, NULL, NULL, NULL, 0, 1)")
+        chain = nv_analysis.Function(CODE, "child", k).chain("child", 1)
+        self.assertEqual(len(chain), 2, chain)
+        self.assertIn("helper#1a2b result = OBJVBIOS", chain[1])
+
     def test_class_reaches_the_callee_but_a_leftover_register_does_not(self):
         self.assertEqual(self.types.type[("child", "p0")], "OBJGPU")
         self.assertEqual(self.types.type[("child", "p1")], "OBJVBIOS")

@@ -78,6 +78,9 @@ def strip(annotated):
     return NOTE.sub("", annotated)
 
 
+GUESS = "; rests on an INFERRED class, not proven"
+
+
 class Knowledge:
     """Read access to the receiver index and the live field registry. Raises RuntimeError with the reason."""
 
@@ -114,6 +117,8 @@ class Knowledge:
         self.controls = collections.defaultdict(list)
         for ident, handler, name in self.rows("SELECT id, handler, name FROM control"):
             self.controls[ident].append((handler, name))
+        known = {t for t, in self.rows("SELECT name FROM sqlite_master")}      # an older index has no inferred classes
+        self.guesses = set(self.rows("SELECT func, idx FROM guess")) if "guess" in known else set()
         self.handlers = {handler: (ident, name) for ident, rows in self.controls.items() for handler, name in rows}
 
     def check_program(self, program):
@@ -240,7 +245,8 @@ class Function:
             row = self.k.param(self.name, idx) if idx < 6 else None
             if row:
                 self.receivers[var] = (row[0], bool(row[7]), row[1] + (f", {row[2]} sites" if row[2] else "") + (
-                    f", {row[6]} call sites of unknown class" if row[6] else ""))
+                    f", {row[6]} call sites of unknown class" if row[6] else "") + (
+                    GUESS if (self.name, idx) in self.k.guesses else ""))
             elif idx in clash:
                 self.conflicts.append(f"{var}: callers pass different classes {clash[idx]}")
             else:
@@ -467,10 +473,14 @@ class Function:
                     "passed to": f"goes to {other} as {value} at {at or 0:#x}",
                     "register aperture": f"its +0x4120 is the aperture given to {other} at {at or 0:#x}",
                     "returns": "every return path gives this class", "GPU HAL binding": "bound in an OBJGPU HAL slot",
-                    "control handler": "exported by that control class"}[rule]
+                    "control handler": "exported by that control class", "executed": "seen in an offline start of the driver",
+                    "executed in a sweep": "seen when the function ran alone, offline",
+                    "class cast": "the cast at this call names the class",
+                    "executed: parent of the live objects": "the objects that it created offline have this parent"}.get(rule, rule)
+            text += GUESS if (func, idx) in self.k.guesses else ""
             out.append(f"{who} = {cls}: {text}" + (f"; {sites} sites, none disagree" if sites else "") +
                        (f", {unknown} call sites pass an unknown class" if unknown else ""))
-            root = re.match(r"\[*(?:p(\d)|R:(\w+))", value or "")
+            root = re.match(r"\[*(?:p(\d)|R:([\w#]+))", value or "")
             if not root or rule == "register aperture":
                 break
             func, idx, depth = (root.group(2), -1, depth - 1) if root.group(2) else (other, int(root.group(1)), depth - 1)
